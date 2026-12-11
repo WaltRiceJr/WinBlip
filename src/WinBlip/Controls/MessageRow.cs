@@ -1,6 +1,7 @@
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Documents;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
@@ -21,6 +22,10 @@ public interface IMessageRowHost
     bool RepliesEnabled { get; }
     void React(ThreadItem item, string tapback, bool remove);
     void BeginReply(ThreadItem item);
+    /// <summary>Put the bubble's text in the composer as a quotation.</summary>
+    void Quote(ThreadItem item);
+    void CopyImage(WireAttachment attachment);
+    void OpenSettings();
     void Retry(PendingSend pending);
     void Discard(PendingSend pending);
     void OpenAttachment(WireAttachment attachment, bool saveAs);
@@ -45,7 +50,8 @@ public sealed class MessageRow : UserControl
         ("laugh", "😂", "Laugh"), ("emphasize", "‼️", "Emphasize"), ("question", "❓", "Question"),
     ];
 
-    private FrameworkElement? _column;
+    private FrameworkElement? _column, _card;
+    private const double CardWidth = 300;
 
     /// <summary>
     /// The <see cref="ThreadItem"/> to draw. Typed as object on purpose: the XAML compiler
@@ -61,7 +67,12 @@ public sealed class MessageRow : UserControl
     {
         HorizontalContentAlignment = HorizontalAlignment.Stretch;
         IsTabStop = false;
-        SizeChanged += (_, e) => { if (_column is not null) _column.MaxWidth = BubbleWidth(e.NewSize.Width); };
+        SizeChanged += (_, e) =>
+        {
+            var width = BubbleWidth(e.NewSize.Width);
+            if (_column is not null) _column.MaxWidth = width;
+            if (_card is not null) _card.Width = Math.Min(CardWidth, width);
+        };
     }
 
     private static double BubbleWidth(double rowWidth) =>
@@ -71,7 +82,7 @@ public sealed class MessageRow : UserControl
 
     private void Rebuild()
     {
-        _column = null;
+        _column = _card = null;
         if (Item is not ThreadItem item) { Content = null; return; }
 
         if (item.IsDivider)
@@ -152,7 +163,14 @@ public sealed class MessageRow : UserControl
         if (body is not null)
         {
             if (item.Time is { } time) ToolTipService.SetToolTip(body, time.ToString("f"));
-            body.ContextFlyout = Menu(item, host);
+            if (body is Border { Child: TextBlock words } bubble)
+            {
+                var url = MessageActions.FirstUrl(item.Text);
+                words.ContextFlyout = null;         // ours, not the text control's Copy / Select all
+                Hook(words, item, link: url, text: words);
+                Hook(bubble, item, link: url);
+            }
+            else Hook(body, item);
             column.Children.Add(WithTapbacks(body, item, mine, side));
         }
         if (item.Link is not null) column.Children.Add(LinkCard(item, item.Link, side, host));
@@ -295,7 +313,7 @@ public sealed class MessageRow : UserControl
     private FrameworkElement Attachment(ThreadItem item, WireAttachment a, HorizontalAlignment side, IMessageRowHost? host)
     {
         var inline = (a.IsImage || a.IsSticker) && !string.IsNullOrEmpty(a.Id) && (a.Bytes ?? 0) <= MediaCache.AutoLoadBytes;
-        if (!inline || host?.Media is not { } media) return FileChip(a, side, host, null);
+        if (!inline || host?.Media is not { } media) return FileChip(item, a, side, host, null);
 
         var sticker = a.IsSticker;
         var frame = new Border
@@ -308,7 +326,7 @@ public sealed class MessageRow : UserControl
             Child = new ProgressRing { Width = 22, Height = 22, IsActive = true },
         };
         frame.Tapped += (_, _) => host.OpenAttachment(a, saveAs: false);
-        frame.ContextFlyout = AttachmentMenu(a, host);
+        Hook(frame, item, attachment: a);
         if (item.Time is { } time) ToolTipService.SetToolTip(frame, time.ToString("f"));
 
         _ = LoadAsync();
@@ -339,12 +357,12 @@ public sealed class MessageRow : UserControl
                 frame.Width = double.NaN;
                 frame.Height = double.NaN;
                 frame.Background = null;
-                frame.Child = FileChip(a, side, host, e.Message.Replace("error: ", ""));
+                frame.Child = FileChip(item, a, side, host, e.Message.Replace("error: ", ""));
             }
         }
     }
 
-    private static FrameworkElement FileChip(WireAttachment a, HorizontalAlignment side, IMessageRowHost? host, string? note)
+    private FrameworkElement FileChip(ThreadItem item, WireAttachment a, HorizontalAlignment side, IMessageRowHost? host, string? note)
     {
         var glyph = a.IsImage ? "" : a.IsVideo ? "" : a.IsAudio ? "" : "";
         var detail = note ?? (a.Bytes is > 0 ? Size(a.Bytes.Value) : "");
@@ -375,22 +393,10 @@ public sealed class MessageRow : UserControl
         if (!string.IsNullOrEmpty(a.Id) && host is not null)
         {
             chip.Tapped += (_, _) => host.OpenAttachment(a, saveAs: false);
-            chip.ContextFlyout = AttachmentMenu(a, host);
+            Hook(chip, item, attachment: a);
             ToolTipService.SetToolTip(chip, "Click to open");
         }
         return chip;
-    }
-
-    private static MenuFlyout AttachmentMenu(WireAttachment a, IMessageRowHost host)
-    {
-        var menu = new MenuFlyout();
-        var open = new MenuFlyoutItem { Text = "Open", Icon = new FontIcon { Glyph = "" } };
-        open.Click += (_, _) => host.OpenAttachment(a, saveAs: false);
-        var save = new MenuFlyoutItem { Text = "Save as…", Icon = new FontIcon { Glyph = "" } };
-        save.Click += (_, _) => host.OpenAttachment(a, saveAs: true);
-        menu.Items.Add(open);
-        menu.Items.Add(save);
-        return menu;
     }
 
     private FrameworkElement LinkCard(ThreadItem item, WireLink link, HorizontalAlignment side, IMessageRowHost? host)
@@ -400,10 +406,11 @@ public sealed class MessageRow : UserControl
         {
             Background = Res("BubbleInBrush"),
             CornerRadius = new CornerRadius(14),
-            Width = 300,
+            Width = Math.Min(CardWidth, BubbleWidth(ActualWidth)),      // a fixed width, but never wider than the column in a narrow window
             HorizontalAlignment = side,
             Child = stack,
         };
+        _card = card;
         var words = new StackPanel { Padding = new Thickness(12, 8, 12, 10), Spacing = 1 };
         var title = string.IsNullOrWhiteSpace(link.Title) ? link.Url! : link.Title!;
         words.Children.Add(new TextBlock
@@ -418,15 +425,8 @@ public sealed class MessageRow : UserControl
         {
             card.Tapped += async (_, _) => await Windows.System.Launcher.LaunchUriAsync(uri);
             ToolTipService.SetToolTip(card, link.Url);
-            var menu = new MenuFlyout();
-            var open = new MenuFlyoutItem { Text = "Open link" };
-            open.Click += async (_, _) => await Windows.System.Launcher.LaunchUriAsync(uri);
-            var copy = new MenuFlyoutItem { Text = "Copy link" };
-            copy.Click += (_, _) => Copy(link.Url!);
-            menu.Items.Add(open);
-            menu.Items.Add(copy);
-            card.ContextFlyout = menu;
         }
+        Hook(card, item, link: link.Url);
 
         if (!string.IsNullOrEmpty(link.ImageId) && host?.Media is { } media)
         {
@@ -445,7 +445,7 @@ public sealed class MessageRow : UserControl
         return card;
     }
 
-    private static FrameworkElement Caption(ThreadItem item, HorizontalAlignment side, IMessageRowHost? host)
+    private FrameworkElement Caption(ThreadItem item, HorizontalAlignment side, IMessageRowHost? host)
     {
         var caption = new TextBlock
         {
@@ -458,47 +458,119 @@ public sealed class MessageRow : UserControl
         };
         if (item.Pending is { State: PendingState.Failed } failed && host is not null)
         {
-            var menu = new MenuFlyout();
-            var retry = new MenuFlyoutItem { Text = "Try again" };
-            retry.Click += (_, _) => host.Retry(failed);
-            var discard = new MenuFlyoutItem { Text = "Discard" };
-            discard.Click += (_, _) => host.Discard(failed);
-            menu.Items.Add(retry);
-            menu.Items.Add(discard);
-            caption.ContextFlyout = menu;
             caption.Tapped += (_, _) => host.Retry(failed);
+            Hook(caption, item);
         }
         return caption;
     }
 
-    private static MenuFlyout Menu(ThreadItem item, IMessageRowHost? host)
+    // ---------------------------------------------------------------- the right-click menu
+
+    /// <summary>
+    /// Right-click (or the Menu key, or a long press) on any part of a message opens one menu
+    /// for the whole message, with the entries for the part that was hit listed first.
+    /// Built when asked for: most rows are never right-clicked.
+    /// </summary>
+    private void Hook(FrameworkElement part, ThreadItem item, WireAttachment? attachment = null, string? link = null, TextBlock? text = null)
     {
-        var menu = new MenuFlyout();
-        var copy = new MenuFlyoutItem { Text = "Copy", Icon = new FontIcon { Glyph = "" } };
-        copy.Click += (_, _) => Copy(item.Text);
-        menu.Items.Add(copy);
-
-        var guid = item.Message?.Guid;
-        if (host is null || string.IsNullOrEmpty(guid) || item.Tombstone) return menu;
-
-        if (host.RepliesEnabled)
+        part.ContextRequested += (_, e) =>
         {
-            var reply = new MenuFlyoutItem { Text = "Reply", Icon = new FontIcon { Glyph = "" } };
-            reply.Click += (_, _) => host.BeginReply(item);
-            menu.Items.Add(reply);
+            if (Host is not { } host || !ReferenceEquals(Item, item)) return;
+            var flyout = Menu(item, host, attachment, link, text?.SelectedText ?? "");
+            if (flyout is null) return;
+            e.Handled = true;
+            var options = new FlyoutShowOptions { ShowMode = FlyoutShowMode.Standard };
+            if (e.TryGetPosition(part, out var at)) options.Position = at;
+            flyout.ShowAt(part, options);
+        };
+    }
+
+    private static CommandBarFlyout? Menu(ThreadItem item, IMessageRowHost host, WireAttachment? attachment, string? link, string selection)
+    {
+        var flyout = new CommandBarFlyout { AlwaysExpanded = true };
+        var list = flyout.SecondaryCommands;
+        void Add(string label, string glyph, Action act)
+        {
+            var entry = new AppBarButton { Label = label, Icon = new FontIcon { Glyph = glyph } };
+            entry.Click += (_, _) => { flyout.Hide(); act(); };
+            list.Add(entry);
         }
-        if (host.TapbacksEnabled)
+        void Rule()
         {
-            menu.Items.Add(new MenuFlyoutSeparator());
+            if (list.Count > 0 && list[^1] is not AppBarSeparator) list.Add(new AppBarSeparator());
+        }
+
+        if (item.Pending is { State: PendingState.Failed } failed)
+        {
+            Add("Try again", "", () => host.Retry(failed));
+            Add("Discard", "", () => host.Discard(failed));
+            Rule();
+        }
+
+        // Tapbacks across the top, the way Messages offers them; the ones already given are lit.
+        var canReact = MessageActions.CanReact(item);
+        if (canReact && host.TapbacksEnabled)
+        {
             foreach (var (kind, emoji, label) in TapbackChoices)
             {
                 var mine = item.Tapbacks.Any(t => t.Mine && t.Emoji == emoji);
-                var entry = new MenuFlyoutItem { Text = mine ? $"{emoji}  Remove {label}" : $"{emoji}  {label}" };
-                entry.Click += (_, _) => host.React(item, kind, remove: mine);
-                menu.Items.Add(entry);
+                // A plain toggle in a container, not an AppBarToggleButton: that one draws its icon at 16 px,
+                // and these want to be the size Messages shows them.
+                var choice = new ToggleButton
+                {
+                    Content = new TextBlock { Text = emoji, FontSize = 18, FontFamily = new FontFamily("Segoe UI Emoji") },
+                    IsChecked = mine,
+                    Width = 32,                 // the strip is 40 high; anything taller is clipped
+                    Height = 32,
+                    Padding = new Thickness(0),
+                    Margin = new Thickness(4),
+                    CornerRadius = new CornerRadius(16),
+                    Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+                    BorderThickness = new Thickness(0),
+                };
+                ToolTipService.SetToolTip(choice, mine ? $"Remove {label}" : label);
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(choice, mine ? $"Remove {label}" : label);
+                choice.Click += (_, _) => { flyout.Hide(); host.React(item, kind, remove: mine); };
+                flyout.PrimaryCommands.Add(new AppBarElementContainer { Content = choice });
             }
         }
-        return menu;
+
+        if (attachment is { Id.Length: > 0 })
+        {
+            Add("Open", "", () => host.OpenAttachment(attachment, saveAs: false));
+            if (attachment.IsImage || attachment.IsSticker) Add("Copy image", "", () => host.CopyImage(attachment));
+            Add("Save as…", "", () => host.OpenAttachment(attachment, saveAs: true));
+            Rule();
+        }
+
+        if (Uri.TryCreate(link, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https")
+        {
+            Add("Open link", "", () => _ = Windows.System.Launcher.LaunchUriAsync(uri));
+            Add("Copy link", "", () => Copy(link!));
+            Rule();
+        }
+
+        var canReply = MessageActions.CanReply(item, host.IsGroup);
+        if (canReply && host.RepliesEnabled) Add("Reply", "", () => host.BeginReply(item));
+        if (item.Pending is null && MessageActions.QuoteText(item).Length > 0) Add("Quote and reply", "", () => host.Quote(item));
+        if (!item.Tombstone && item.Text.Length > 0)
+        {
+            if (selection.Length > 0) Add("Copy selection", "", () => Copy(selection));
+            Add(selection.Length > 0 ? "Copy message" : "Copy", "", () => Copy(item.Text));
+        }
+
+        // Both drive the Messages window on the Mac, so they are opt-in; say where the switch is.
+        var needTapbacks = canReact && !host.TapbacksEnabled;
+        var needReplies = canReply && !host.RepliesEnabled;
+        if (needTapbacks || needReplies)
+        {
+            Rule();
+            Add(needTapbacks && needReplies ? "Turn on tapbacks and replies…" : needTapbacks ? "Turn on tapbacks…" : "Turn on replies…",
+                "", host.OpenSettings);
+        }
+
+        if (list.Count > 0 && list[^1] is AppBarSeparator) list.RemoveAt(list.Count - 1);
+        return list.Count == 0 && flyout.PrimaryCommands.Count == 0 ? null : flyout;
     }
 
     private static void Copy(string text)

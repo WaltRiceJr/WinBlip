@@ -149,7 +149,7 @@ public sealed class DemoTransport : ITransport
         TimeSpan? timeout = null, CancellationToken ct = default)
     {
         if (Offline) throw new BridgeOfflineException("Cannot reach demo-mac (the demo is set offline).");
-        await Task.Delay(tool == "imsg-send" ? 450 : 15, ct).ConfigureAwait(false);     // a believable round trip
+        await Task.Delay(tool == "imsg-send" ? 450 : tool == "imsg-read" ? 500 : 15, ct).ConfigureAwait(false);     // a believable round trip
         lock (_gate)
         {
             return tool switch
@@ -364,6 +364,25 @@ public sealed class DemoTransport : ITransport
     private ExecResult Read(IReadOnlyList<string> args)
     {
         var chat = Value(args, "--chat");
+        if (args.Count == 2 && args[0] is "--pin" or "--unpin" or "--mute" or "--unmute" or "--unread")
+        {
+            // Like the real tool: one-to-one conversations only, and the handle must exist.
+            var handle = args[1];
+            if (TextUtil.IsGroupId(handle) || !_messages.Any(m => m.Chat == handle))
+                return Fail(1, $"imsg-read: no one-to-one conversation with {handle}");
+            switch (args[0])
+            {
+                case "--pin": if (!_pins.Contains(handle)) _pins.Add(handle); break;
+                case "--unpin": _pins.Remove(handle); break;
+                case "--mute": _muted.Add(handle); break;
+                case "--unmute": _muted.Remove(handle); break;
+                default:
+                    if (_messages.LastOrDefault(m => m.Chat == handle && !m.FromMe) is { } newest) newest.Read = false;
+                    break;
+            }
+            _ = Task.Run(async () => { await Task.Delay(150).ConfigureAwait(false); Tick(); });
+            return Text("ok\n");
+        }
         foreach (var m in _messages.Where(m => !m.FromMe && (args.Contains("--all") || m.Chat == chat))) m.Read = true;
         _ = Task.Run(async () => { await Task.Delay(150).ConfigureAwait(false); Tick(); });
         return Text("ok\n");

@@ -61,20 +61,32 @@ publish\WinBlip\WinBlip.exe                      # a folder you can copy anywher
 
 ## What it does
 
-- Conversation list with contact names and photos, pins and mutes as set on the Mac, unread dots,
-  and a filter box (Ctrl+K).
+- Conversation list with contact names and photos, unread dots, and a filter box (Ctrl+K). Pinned
+  conversations sit above the list as a grid of large round photos, as in Messages on the Mac.
+- Right-click a conversation: Pin / Unpin, Mark as Read / Mark as Unread, Hide Alerts / Show Alerts.
+  Pinning, alerts and marking unread change the Mac too, so they follow you to every device. The
+  bridge can do this for one-to-one conversations only; for a group those items are greyed out.
 - Threads with bubbles for iMessage / SMS / RCS, group sender labels, photos (HEIC arrives as JPEG),
   file attachments, link cards, replies, tapbacks, edited and unsent markers, "Read" and "Delivered".
+- Right-click a message: a tapback strip, Reply, Quote and reply, Copy (or Copy selection); on a
+  photo Open, Copy image and Save as; on a link Open link and Copy link.
 - Sending text and files: Enter sends, Shift+Enter is a new line; paste an image, drop a file, or use
   the paperclip. A send that fails stays in the thread with Retry.
 - New conversation (Ctrl+N) by name, number or email, looked up in Contacts on the Mac.
 - New messages arrive by push (the bridge watches the Messages database), with a slow poll as a
   safety net. Toast notifications with a reply box; closing the window keeps WinBlip in the tray.
-- Optional, off by default, in Settings: sending tapbacks and inline replies (these drive the Messages
-  window on the Mac), and marking a conversation read on the Mac when you open it here.
+- Optional, off by default, in Settings: sending tapbacks and inline replies, and marking a
+  conversation read on the Mac when you open it here. While tapbacks or replies are off, the message
+  menu offers a shortcut to turn them on.
 
 Opening a conversation clears its dot on this PC only. Nothing is marked read on the Mac, and no read
-receipt goes out, unless you turn that on.
+receipt goes out, unless you turn that on or choose Mark as Read from the menu.
+
+Tapbacks, replies, pinning, alerts and marking unread work by driving the Messages window on the Mac,
+so each takes a second or two, briefly brings Messages forward there, and needs one more permission:
+**Accessibility** for `/usr/libexec/sshd-keygen-wrapper` (Privacy & Security > Accessibility). They
+also need the Mac's screen unlocked. The change shows here at once and is put back, with a note under
+the list, if the Mac refuses it.
 
 Not here yet, though the bridge supports them: unsend, FaceTime links, typing indicators, saving
 contacts, full-text search of message history, starting a new group.
@@ -115,7 +127,12 @@ run the real `blip-dispatch`, `imsg`, `contacts` against it. With `WINBLIP_TEST_
 `SshTransportTests` also run the built-in transport over a real SSH connection to
 `tests/fixtures/fake_sshd.py`, which fronts those same tools.
 
-Sending, tapbacks, replies and mark-read need Messages.app and are only exercised against the fake.
+Sending, tapbacks, replies, mark-read, pinning and alerts need Messages.app and are only exercised
+against the fake.
+
+For a picture of the window without a screen, set `WINBLIP_SNAPSHOT` to a `.png` path before starting:
+the app renders its own content to that file a few seconds after launch, and again whenever the file
+is deleted.
 
 ## Credits
 

@@ -76,7 +76,56 @@
 
                 <ListView x:Name="ConversationList" Grid.Row="2" ItemsSource="{x:Bind Conversations}"
                           SelectionMode="Single" SelectionChanged="OnConversationSelected"
-                          ContainerContentChanging="OnConversationContainer" Padding="4,0,4,4">
+                          ContainerContentChanging="OnConversationContainer" ContextRequested="OnConversationListContext"
+                          Padding="4,0,4,4">
+                    <!-- Pinned conversations, the way Messages shows them: large round pictures in a
+                         grid above the list, with no preview. They scroll away with the list. -->
+                    <ListView.Header>
+                        <ItemsRepeater x:Name="PinnedGrid" ItemsSource="{x:Bind Pinned}" Margin="4,2,4,8" Visibility="Collapsed">
+                            <ItemsRepeater.Layout>
+                                <UniformGridLayout Orientation="Horizontal" MaximumRowsOrColumns="3" MinItemWidth="84"
+                                                   ItemsStretch="Fill" MinRowSpacing="2" MinColumnSpacing="2" />
+                            </ItemsRepeater.Layout>
+                            <ItemsRepeater.ItemTemplate>
+                                <!-- ItemsRepeater sets no DataContext on an x:Bind template, so the tile carries its row in Tag. -->
+                                <DataTemplate x:DataType="vm:ConversationVM">
+                                    <Button Style="{StaticResource SubtleButtonStyle}" Padding="0" CornerRadius="8"
+                                            HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
+                                            Tag="{x:Bind}" Click="OnPinnedClick" ContextRequested="OnPinnedContext"
+                                            AutomationProperties.Name="{x:Bind AccessibleName, Mode=OneWay}">
+                                        <Grid>
+                                            <Border CornerRadius="8" Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                                                    Opacity="{x:Bind ActiveOpacity, Mode=OneWay}" />
+                                            <StackPanel Spacing="6" Padding="4,10,4,8">
+                                                <Grid Width="60" Height="60" HorizontalAlignment="Center">
+                                                    <PersonPicture Width="60" Height="60"
+                                                                   DisplayName="{x:Bind AvatarName, Mode=OneWay}"
+                                                                   ProfilePicture="{x:Bind Avatar, Mode=OneWay}"
+                                                                   IsGroup="{x:Bind IsGroup, Mode=OneWay}" />
+                                                    <!-- Unread: a dot at the top left of the picture, ringed so it reads on a photo. -->
+                                                    <Border Width="16" Height="16" CornerRadius="8" Margin="-2,-2,0,0"
+                                                            HorizontalAlignment="Left" VerticalAlignment="Top"
+                                                            Background="{ThemeResource SolidBackgroundFillColorBaseBrush}"
+                                                            Visibility="{x:Bind UnreadVisibility, Mode=OneWay}">
+                                                        <Ellipse Width="10" Height="10" Fill="{ThemeResource UnreadDotBrush}" />
+                                                    </Border>
+                                                    <Border Width="18" Height="18" CornerRadius="9" Margin="0,0,-2,-2"
+                                                            HorizontalAlignment="Right" VerticalAlignment="Bottom"
+                                                            Background="{ThemeResource SolidBackgroundFillColorBaseBrush}"
+                                                            Visibility="{x:Bind MutedVisibility, Mode=OneWay}">
+                                                        <FontIcon Glyph="&#xE7ED;" FontSize="10" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                                    </Border>
+                                                </Grid>
+                                                <TextBlock Text="{x:Bind Title, Mode=OneWay}" FontSize="12" MaxLines="1"
+                                                           FontWeight="{x:Bind TileWeight, Mode=OneWay}"
+                                                           HorizontalAlignment="Center" TextAlignment="Center" TextTrimming="CharacterEllipsis" />
+                                            </StackPanel>
+                                        </Grid>
+                                    </Button>
+                                </DataTemplate>
+                            </ItemsRepeater.ItemTemplate>
+                        </ItemsRepeater>
+                    </ListView.Header>
                     <ListView.ItemContainerStyle>
                         <Style TargetType="ListViewItem" BasedOn="{StaticResource DefaultListViewItemStyle}">
                             <Setter Property="Padding" Value="0" />
@@ -129,12 +178,16 @@
                            HorizontalAlignment="Center" VerticalAlignment="Top" TextAlignment="Center" TextWrapping="Wrap"
                            Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
 
-                <InfoBar x:Name="OfflineBar" Grid.Row="3" Margin="8,0,8,8" Severity="Warning" IsClosable="False" IsOpen="False"
-                         Title="Mac unreachable">
-                    <InfoBar.ActionButton>
-                        <Button Content="Retry" Click="OnRetry" />
-                    </InfoBar.ActionButton>
-                </InfoBar>
+                <StackPanel Grid.Row="3">
+                    <!-- Why a pin, an alert switch or a read mark did not take on the Mac. -->
+                    <InfoBar x:Name="SidebarNotice" Margin="8,0,8,8" Severity="Error" IsOpen="False" />
+                    <InfoBar x:Name="OfflineBar" Margin="8,0,8,8" Severity="Warning" IsClosable="False" IsOpen="False"
+                             Title="Mac unreachable">
+                        <InfoBar.ActionButton>
+                            <Button Content="Retry" Click="OnRetry" />
+                        </InfoBar.ActionButton>
+                    </InfoBar>
+                </StackPanel>
             </Grid>
 
             <!-- Content -->

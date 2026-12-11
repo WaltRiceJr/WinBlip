@@ -71,6 +71,81 @@ public class SessionTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Pinning_moves_the_conversation_at_once_and_the_mac_confirms_it()
+    {
+        var list = await StartedAsync();
+        var jonas = list.Single(c => c.Title == "Jonas Lindqvist");
+        Assert.False(jonas.Pinned);
+
+        var seen = new List<bool>();
+        _session.ConversationsChanged += l => { lock (seen) seen.Add(l.Single(c => c.Id == jonas.Id).Pinned); };
+        var pinning = _session.SetPinnedAsync(jonas, true);
+        Assert.True(_session.Conversations.Single(c => c.Id == jonas.Id).Pinned);      // before the Mac has answered
+        await pinning;
+        await Until(() => _session.Conversations.Take(3).Select(c => c.Title).SequenceEqual(["Maya Okafor", "Trailheads", "Jonas Lindqvist"]) ? "ok" : null);
+        await Task.Delay(400);                                                          // a refresh from the Mac's own answer
+        lock (seen) Assert.DoesNotContain(false, seen);                                 // and it never flickered back
+
+        var maya = _session.Conversations[0];
+        await _session.SetPinnedAsync(maya, false);
+        await Until(() => _session.Conversations.Take(2).Select(c => c.Title).SequenceEqual(["Trailheads", "Jonas Lindqvist"]) ? "ok" : null);
+    }
+
+    [Fact]
+    public async Task A_change_the_mac_refuses_is_put_back_and_groups_are_not_attempted()
+    {
+        var list = await StartedAsync();
+        var maya = list[0];
+        var group = list.First(c => c.IsGroup);
+
+        _demo.Offline = true;
+        await Assert.ThrowsAsync<BridgeOfflineException>(() => _session.SetMutedAsync(maya, true));
+        Assert.False(_session.Conversations.Single(c => c.Id == maya.Id).Muted);
+        await Assert.ThrowsAsync<BridgeOfflineException>(() => _session.SetPinnedAsync(maya, false));
+        Assert.True(_session.Conversations.Single(c => c.Id == maya.Id).Pinned);
+        _demo.Offline = false;
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => _session.SetPinnedAsync(group, false));
+        Assert.True(_session.Conversations.Single(c => c.Id == group.Id).Pinned);
+    }
+
+    [Fact]
+    public async Task Hiding_alerts_reaches_the_mac_and_quiets_the_unread_count()
+    {
+        var maya = (await StartedAsync())[0];
+        Assert.Equal(2, _session.TotalUnread);
+        await _session.SetMutedAsync(maya, true);
+        Assert.True(_session.Conversations.Single(c => c.Id == maya.Id).Muted);
+        Assert.Equal(1, _session.TotalUnread);
+        await _session.SetMutedAsync(_session.Conversations.Single(c => c.Id == maya.Id), false);
+        await Until(() => _session.TotalUnread == 2 ? "ok" : null);
+    }
+
+    [Fact]
+    public async Task Marking_unread_brings_the_dot_back_until_the_conversation_is_opened_again()
+    {
+        var jonas = (await StartedAsync()).Single(c => c.Title == "Jonas Lindqvist");
+        Assert.Equal(0, jonas.Unread);
+
+        await _session.MarkUnreadAsync(jonas);
+        Assert.True(_session.Conversations.Single(c => c.Id == jonas.Id).Unread > 0);
+        Assert.Contains(jonas.Id, new JsonStore<AppState>(Path.Combine(_dir, "state.json")).Load().LocalUnread);
+        // The Mac was told too: its own count says so once the read mark here is out of the way.
+        await Until(() => _session.Conversations.Single(c => c.Id == jonas.Id).Unread > 0 ? "ok" : null);
+
+        await _session.MarkReadEverywhereAsync(_session.Conversations.Single(c => c.Id == jonas.Id));
+        Assert.Equal(0, _session.Conversations.Single(c => c.Id == jonas.Id).Unread);
+        await Task.Delay(500);                                                          // the Mac's refreshed answer agrees
+        Assert.Equal(0, _session.Conversations.Single(c => c.Id == jonas.Id).Unread);
+        Assert.DoesNotContain(jonas.Id, new JsonStore<AppState>(Path.Combine(_dir, "state.json")).Load().LocalUnread);
+
+        // A group can only be marked here; nothing is asked of the Mac.
+        var group = _session.Conversations.First(c => c.IsGroup && c.Unread == 0);
+        await _session.MarkUnreadAsync(group);
+        Assert.True(_session.Conversations.Single(c => c.Id == group.Id).Unread > 0);
+    }
+
+    [Fact]
     public async Task Text_rides_stdin_never_argv_and_the_push_channel_brings_it_back()
     {
         var maya = (await StartedAsync())[0];

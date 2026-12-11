@@ -232,6 +232,11 @@ public sealed class BridgeClient(ITransport transport, Func<BridgeFilters>? filt
 
     public Task MarkChatUnreadAsync(string handle, CancellationToken ct = default) => ReadToolAsync(["--unread", handle], ct);
 
+    // Pin and Hide Alerts live in the same tool: all of these click through Messages on the Mac.
+    public Task PinAsync(string handle, bool pin, CancellationToken ct = default) => ReadToolAsync([pin ? "--pin" : "--unpin", handle], ct);
+
+    public Task MuteAsync(string handle, bool mute, CancellationToken ct = default) => ReadToolAsync([mute ? "--mute" : "--unmute", handle], ct);
+
     private async Task ReadToolAsync(string[] args, CancellationToken ct)
     {
         var r = await transport.ExecAsync("imsg-read", args, default, TimeSpan.FromSeconds(180), ct).ConfigureAwait(false);

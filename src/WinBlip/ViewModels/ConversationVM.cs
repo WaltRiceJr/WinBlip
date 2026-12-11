@@ -29,6 +29,7 @@ public sealed class ConversationVM : Observable
     private Conversation _model;
     private ImageSource? _avatar;
     private bool _avatarAsked;
+    private bool _isActive;
 
     public ConversationVM(Conversation model) => _model = model;
 
@@ -47,9 +48,20 @@ public sealed class ConversationVM : Observable
     public Windows.UI.Text.FontWeight TitleWeight =>
         _model.Unread > 0 ? Microsoft.UI.Text.FontWeights.Bold : Microsoft.UI.Text.FontWeights.SemiBold;
 
+    /// <summary>True for the conversation that is open. A pinned tile draws its own selection from this.</summary>
+    public bool IsActive
+    {
+        get => _isActive;
+        set { if (Set(ref _isActive, value)) Raise(nameof(ActiveOpacity)); }
+    }
+    public double ActiveOpacity => _isActive ? 1 : 0;
+    public Windows.UI.Text.FontWeight TileWeight =>
+        _model.Unread > 0 ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal;
+    public string AccessibleName => ToString();
+
     /// <summary>What a screen reader announces for the row.</summary>
     public override string ToString() =>
-        $"{Title}{(_model.Unread > 0 ? ", unread" : "")}, {Time}, {Preview}";
+        $"{Title}{(_model.Pinned ? ", pinned" : "")}{(_model.Unread > 0 ? ", unread" : "")}, {Time}, {Preview}";
 
     public ImageSource? Avatar
     {
@@ -74,7 +86,7 @@ public sealed class ConversationVM : Observable
         try
         {
             var path = await media.AvatarAsync(_model.Id, _model.IsGroup);
-            if (path is not null) Avatar = Imaging.FromFile(path, 96);
+            if (path is not null) Avatar = Imaging.FromFile(path, 128);
         }
         catch (Exception) { _avatarAsked = false; }     // offline: ask again next time the row is shown
     }

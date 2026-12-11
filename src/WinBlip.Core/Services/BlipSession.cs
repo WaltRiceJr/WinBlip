@@ -31,6 +31,7 @@ public sealed class BlipSession : IAsyncDisposable
     private readonly SemaphoreSlim _retry = new(0, 1);
     private readonly Dictionary<string, string> _names = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _gate = new();
+    private readonly Dictionary<string, ChatOverride> _overrides = new(StringComparer.OrdinalIgnoreCase);
 
     private List<WireGroup>? _groups;
     private DateTime _groupsAt = DateTime.MinValue;
@@ -181,8 +182,7 @@ public sealed class BlipSession : IAsyncDisposable
             foreach (var m in recent)
                 if (!string.IsNullOrWhiteSpace(m.Name) && m.Handle is { Length: > 0 } h && !TextUtil.IsGroupId(m.Chat))
                     _names[m.Chat ?? h] = m.Name!;
-            list = ConversationBuilder.Build(_chats, _groups, _readState, _state.ReadMarks, _names);
-            Conversations = list;
+            list = Rebuild();
         }
 
         SetStatus(new(LinkState.Online, "", _push));
@@ -239,13 +239,14 @@ public sealed class BlipSession : IAsyncDisposable
         List<Conversation> list;
         lock (_gate)
         {
+            var wasMarkedUnread = _state.LocalUnread.Remove(c.Id);
             var latest = _readState?.Chats.FirstOrDefault(r => c.Matches(r.Chat))?.Latest ?? "";
             var mark = string.CompareOrdinal(latest, newestInboundTs) > 0 ? latest : newestInboundTs;
-            if (mark.Length == 0) return;
-            if (_state.ReadMarks.TryGetValue(c.Id, out var old) && string.CompareOrdinal(old, mark) >= 0 && c.Unread == 0) return;
-            _state.ReadMarks[c.Id] = mark;
-            list = ConversationBuilder.Build(_chats, _groups, _readState, _state.ReadMarks, _names);
-            Conversations = list;
+            var old = _state.ReadMarks.GetValueOrDefault(c.Id);
+            var moves = mark.Length > 0 && (old is null || string.CompareOrdinal(mark, old) > 0);
+            if (!wasMarkedUnread && !moves && (mark.Length == 0 || c.Unread == 0)) return;
+            if (moves) _state.ReadMarks[c.Id] = mark;
+            list = Rebuild();
         }
         _stateStore.Save(_state);
         ConversationsChanged?.Invoke(list);
@@ -265,13 +266,105 @@ public sealed class BlipSession : IAsyncDisposable
         {
             foreach (var r in _readState?.Chats ?? [])
                 if (r.Unread > 0 && r.Latest is { Length: > 0 } latest) _state.ReadMarks[r.Chat] = latest;
-            list = ConversationBuilder.Build(_chats, _groups, _readState, _state.ReadMarks, _names);
-            Conversations = list;
+            _state.LocalUnread.Clear();
+            list = Rebuild();
         }
         _stateStore.Save(_state);
         ConversationsChanged?.Invoke(list);
         await _bridge.MarkAllReadAsync().ConfigureAwait(false);
         RequestRefresh();
+    }
+
+    /// <summary>
+    /// "Mark as Read" from the conversation's menu: clear the dot here and, for a one-to-one
+    /// conversation the Mac still counts as unread, have Messages mark it read too.
+    /// Throws when the Mac did not confirm; the dot here is cleared either way.
+    /// </summary>
+    public async Task MarkReadEverywhereAsync(Conversation c)
+    {
+        bool unreadOnMac;
+        lock (_gate) unreadOnMac = _readState?.Chats.FirstOrDefault(r => c.Matches(r.Chat))?.Unread > 0;
+        MarkRead(c, "", pushToMac: false);
+        if (!c.IsDirect || !unreadOnMac) return;
+        await _bridge.MarkChatReadAsync(c.Id, null).ConfigureAwait(false);
+        RequestRefresh();
+    }
+
+    /// <summary>
+    /// "Mark as Unread": the dot comes back here at once, then Messages on the Mac is told
+    /// (which syncs to the phone). Throws when the Mac did not confirm; the dot here stays.
+    /// </summary>
+    public async Task MarkUnreadAsync(Conversation c)
+    {
+        Publish(() => _state.LocalUnread.Add(c.Id));
+        _stateStore.Save(_state);
+        if (!c.IsDirect) return;
+        await _bridge.MarkChatUnreadAsync(c.Id).ConfigureAwait(false);
+        RequestRefresh();
+    }
+
+    /// <summary>Pin or unpin on the Mac. The sidebar moves at once and moves back if the Mac refuses.</summary>
+    public Task SetPinnedAsync(Conversation c, bool pinned) => ActAsync(c,
+        wish => wish with { Pinned = pinned },
+        wish => wish with { Pinned = null },
+        chat =>
+        {
+            chat.PinOrder = !pinned ? null : chat.Pinned ? chat.PinOrder : _chats.Where(x => x.Pinned).Select(x => x.PinOrder ?? -1).DefaultIfEmpty(-1).Max() + 1;
+            chat.Pinned = pinned;
+        },
+        () => _bridge.PinAsync(c.Id, pinned));
+
+    /// <summary>Hide Alerts / Show Alerts on the Mac, with the same optimism as <see cref="SetPinnedAsync"/>.</summary>
+    public Task SetMutedAsync(Conversation c, bool muted) => ActAsync(c,
+        wish => wish with { Muted = muted },
+        wish => wish with { Muted = null },
+        chat => chat.Muted = muted,
+        () => _bridge.MuteAsync(c.Id, muted));
+
+    private async Task ActAsync(Conversation c, Func<ChatOverride, ChatOverride> wish, Func<ChatOverride, ChatOverride> forget,
+        Action<WireChat> settle, Func<Task> act)
+    {
+        if (!c.IsDirect) throw new InvalidOperationException("Only a one-to-one conversation can be changed from here.");
+        void Forget()
+        {
+            if (!_overrides.TryGetValue(c.Id, out var now)) return;
+            var rest = forget(now);
+            if (rest is { Pinned: null, Muted: null }) _overrides.Remove(c.Id); else _overrides[c.Id] = rest;
+        }
+
+        Publish(() => _overrides[c.Id] = wish(_overrides.GetValueOrDefault(c.Id) ?? new ChatOverride()));
+        try { await act().ConfigureAwait(false); }
+        catch
+        {
+            Publish(Forget);
+            throw;
+        }
+        // The tool only succeeds once Messages shows the change, so the last answer we hold can be corrected in place.
+        Publish(() =>
+        {
+            foreach (var chat in _chats.Where(x => c.Matches(x.Id))) settle(chat);
+            Forget();
+        });
+        RequestRefresh();
+    }
+
+    /// <summary>The sidebar as it stands, from what the Mac last said plus what is local. Call under the gate.</summary>
+    private List<Conversation> Rebuild()
+    {
+        var list = ConversationBuilder.Build(_chats, _groups, _readState, _state.ReadMarks, _names, _state.LocalUnread, _overrides);
+        Conversations = list;
+        return list;
+    }
+
+    private void Publish(Action change)
+    {
+        List<Conversation> list;
+        lock (_gate)
+        {
+            change();
+            list = Rebuild();
+        }
+        ConversationsChanged?.Invoke(list);
     }
 
     public int TotalUnread => Conversations.Count(c => c.Unread > 0 && !c.Muted);

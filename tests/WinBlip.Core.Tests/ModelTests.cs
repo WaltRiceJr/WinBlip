@@ -73,6 +73,51 @@ public class ConversationBuilderTests
     }
 
     [Fact]
+    public void A_pin_or_alert_change_on_its_way_to_the_mac_shows_at_once_and_a_new_pin_goes_last()
+    {
+        var chats = new[]
+        {
+            Chat("+15555550101", "2026-01-01T00:00:00Z"), Chat("+15555550102", "2026-01-03T00:00:00Z"),
+            Chat("+15555550103", "2026-01-02T00:00:00Z", pinned: true, pin: 0),
+        };
+        var wishes = new Dictionary<string, ChatOverride>
+        {
+            ["+15555550101"] = new(Pinned: true), ["+15555550103"] = new(Muted: true), ["+15555550102"] = new(Pinned: false),
+        };
+        var list = ConversationBuilder.Build(chats, [], null, new Dictionary<string, string>(), new Dictionary<string, string>(), null, wishes);
+        Assert.Equal(["+15555550103", "+15555550101", "+15555550102"], list.Select(c => c.Id));
+        Assert.Equal([true, true, false], list.Select(c => c.Pinned));
+        Assert.True(list[0].Muted);
+        // Unpinning the only pin leaves plain newest-first order.
+        var none = ConversationBuilder.Build(chats, [], null, new Dictionary<string, string>(), new Dictionary<string, string>(), null,
+            new Dictionary<string, ChatOverride> { ["+15555550103"] = new(Pinned: false) });
+        Assert.Equal(["+15555550102", "+15555550103", "+15555550101"], none.Select(c => c.Id));
+    }
+
+    [Fact]
+    public void A_conversation_marked_unread_here_keeps_its_dot_whatever_the_mac_says()
+    {
+        var chats = new[] { Chat("+15555550101", "2026-01-05T00:00:00Z"), Chat("+15555550102", "2026-01-04T00:00:00Z") };
+        var read = new WireReadState { Chats = [new WireReadChat { Chat = "+15555550101", Unread = 0, Latest = "2026-01-05T00:00:00Z" }] };
+        var list = ConversationBuilder.Build(chats, [], read, new Dictionary<string, string> { ["+15555550101"] = "2026-01-05T00:00:00Z" },
+            new Dictionary<string, string>(), new HashSet<string> { "+15555550101" });
+        Assert.Equal([1, 0], list.Select(c => c.Unread));
+    }
+
+    [Theory]
+    [InlineData("+15555550101", true)]
+    [InlineData("theo@example.com", true)]
+    [InlineData("chat100000000000000001", false)]
+    [InlineData("0123456789abcdef0123456789abcdef", false)]
+    [InlineData("urn:biz:1234", false)]
+    public void Only_a_plain_number_or_address_can_be_pinned_muted_or_marked_unread_from_here(string id, bool direct)
+    {
+        var c = ConversationBuilder.Build([Chat(id, "2026-01-01T00:00:00Z")], [], null, new Dictionary<string, string>(), new Dictionary<string, string>())[0];
+        Assert.Equal(direct, c.IsDirect);
+        Assert.False(Conversation.Draft("+15555550101", null).IsDirect);
+    }
+
+    [Fact]
     public void A_dm_is_titled_with_the_contact_and_remembers_it_when_the_bridge_omits_it()
     {
         var names = new Dictionary<string, string>();
@@ -187,6 +232,53 @@ public class ThreadLayoutTests
         Assert.NotNull(item.Link);
         Assert.Equal(2, item.Tapbacks.Count);
         Assert.Equal(("👍", 2, true), (item.Tapbacks[0].Emoji, item.Tapbacks[0].Count, item.Tapbacks[0].Mine));
+    }
+
+    private static ThreadItem Bubble(WireMessage m) => ThreadLayout.Build([m], Dm, [], Now).Last();
+
+    [Fact]
+    public void A_reply_is_offered_only_where_the_mac_tool_would_act()
+    {
+        WireMessage Sent(string text) { var m = M("2026-06-01T10:00:00Z", text); m.Guid = "G-" + m.Id; return m; }
+
+        Assert.True(MessageActions.CanReply(Bubble(Sent("see you there")), group: false));
+        Assert.False(MessageActions.CanReply(Bubble(Sent("see you there")), group: true));
+        Assert.False(MessageActions.CanReply(Bubble(Sent("look https://example.com/x")), group: false));
+        Assert.False(MessageActions.CanReply(Bubble(M("2026-06-01T10:00:00Z", "no guid yet")), group: false));
+
+        var photo = Sent(""); photo.Attachments = [new WireAttachment { Id = "1", Name = "a.heic", Mime = "image/heic" }];
+        Assert.True(MessageActions.CanReply(Bubble(photo), group: false));
+        var captioned = Sent("look"); captioned.Attachments = photo.Attachments;
+        Assert.False(MessageActions.CanReply(Bubble(captioned), group: false));
+        var file = Sent(""); file.Attachments = [new WireAttachment { Id = "2", Name = "a.pdf", Mime = "application/pdf" }];
+        Assert.False(MessageActions.CanReply(Bubble(file), group: false));
+
+        var unsent = Sent("oops"); unsent.Retracted = true;
+        Assert.False(MessageActions.CanReply(Bubble(unsent), group: false));
+        Assert.False(MessageActions.CanReact(Bubble(unsent)));
+        Assert.True(MessageActions.CanReact(Bubble(file)));
+
+        var pending = new PendingSend { LocalId = "a", Text = "on its way", BaselineId = 0 };
+        var waiting = ThreadLayout.Build([], Dm, [pending], Now)[^1];
+        Assert.False(MessageActions.CanReply(waiting, group: false));
+        Assert.False(MessageActions.CanReact(waiting));
+    }
+
+    [Fact]
+    public void A_quote_is_one_line_cut_between_characters_and_keeps_the_draft()
+    {
+        var m = M("2026-06-01T10:00:00Z", "first line\nsecond line");
+        Assert.Equal("> first line second line\n\nmy reply", MessageActions.QuotedDraft(Bubble(m), "my reply"));
+
+        var longText = string.Concat(Enumerable.Repeat("😀", 250));
+        var quoted = MessageActions.QuotedDraft(Bubble(M("2026-06-01T10:00:00Z", "x" + longText)), "");
+        Assert.Equal("> x" + string.Concat(Enumerable.Repeat("😀", 199)) + "…\n\n", quoted);
+
+        var link = M("2026-06-01T10:00:00Z", "https://example.com/x");
+        link.Link = new WireLink { Url = "https://example.com/x", Title = "X" };
+        Assert.Equal("> https://example.com/x\n\n", MessageActions.QuotedDraft(Bubble(link), ""));
+        Assert.Equal("https://example.com/a", MessageActions.FirstUrl("see https://example.com/a, then https://example.com/b"));
+        Assert.Null(MessageActions.FirstUrl("no links here"));
     }
 
     [Fact]

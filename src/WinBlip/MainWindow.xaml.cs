@@ -4,6 +4,7 @@ using Microsoft.UI.Input;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.Graphics.Imaging;
@@ -52,6 +53,8 @@ public sealed partial class MainWindow : Window, IMessageRowHost
     private string? _pendingOpen;
 
     public ObservableCollection<ConversationVM> Conversations { get; } = [];
+    /// <summary>Pinned conversations, drawn as tiles above the list. Empty while searching: then everything is one list.</summary>
+    public ObservableCollection<ConversationVM> Pinned { get; } = [];
     /// <summary>The transcript's <see cref="ThreadItem"/>s. Typed as object so the XAML compiler leaves the model alone.</summary>
     public ObservableCollection<object> Items { get; } = [];
     private ThreadItem At(int index) => (ThreadItem)Items[index];
@@ -104,6 +107,44 @@ public sealed partial class MainWindow : Window, IMessageRowHost
         catch (Exception) { _tray = null; }      // no tray: closing the window then quits
 
         AttachSession();
+        if (Environment.GetEnvironmentVariable("WINBLIP_SNAPSHOT") is { Length: > 0 } snapshot) _ = SnapshotAsync(snapshot);
+    }
+
+    /// <summary>
+    /// For the README picture and for checking layout without a desktop to look at: with
+    /// WINBLIP_SNAPSHOT=file.png set, the window's content is drawn to that file once it has
+    /// settled, and again whenever the file is deleted. Menus are separate popups and are not in it.
+    /// </summary>
+    private async Task SnapshotAsync(string path)
+    {
+        await Task.Delay(TimeSpan.FromSeconds(6));
+        while (!_quitting)
+        {
+            try
+            {
+                if (!File.Exists(path))
+                {
+                    var render = new Microsoft.UI.Xaml.Media.Imaging.RenderTargetBitmap();
+                    await render.RenderAsync(Root);
+                    var pixels = System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions.ToArray(await render.GetPixelsAsync());
+                    var partial = path + ".part";
+                    using (var file = new FileStream(partial, FileMode.Create))
+                    using (var stream = file.AsRandomAccessStream())
+                    {
+                        var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, stream);
+                        encoder.SetPixelData(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied,
+                            (uint)render.PixelWidth, (uint)render.PixelHeight, 96, 96, pixels);
+                        await encoder.FlushAsync();
+                    }
+                    File.Move(partial, path, overwrite: true);
+                }
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Runtime.InteropServices.COMException)
+            {
+                return;         // a debugging aid: never worth an error on screen
+            }
+            await Task.Delay(500);
+        }
     }
 
     private void AddAccelerator(VirtualKey key, VirtualKeyModifiers modifiers, Action action)
@@ -173,6 +214,8 @@ public sealed partial class MainWindow : Window, IMessageRowHost
         if (_session is null)
         {
             Conversations.Clear();
+            Pinned.Clear();
+            PinnedGrid.Visibility = Visibility.Collapsed;
             _rows.Clear();
             ShowPane();
             StatusText.Text = "";
@@ -246,31 +289,27 @@ public sealed partial class MainWindow : Window, IMessageRowHost
             var live = new HashSet<string>(all.Select(c => c.Id), StringComparer.OrdinalIgnoreCase);
             foreach (var gone in _rows.Keys.Where(k => !live.Contains(k)).ToList()) _rows.Remove(gone);
 
-            for (var i = 0; i < wanted.Count; i++)
-            {
-                var model = wanted[i];
-                if (!_rows.TryGetValue(model.Id, out var row)) _rows[model.Id] = row = new ConversationVM(model);
-                else row.Update(model);
-
-                var at = Conversations.IndexOf(row);
-                if (at == i) continue;
-                if (at < 0) Conversations.Insert(i, row);
-                else Conversations.Move(at, i);
-            }
-            while (Conversations.Count > wanted.Count) Conversations.RemoveAt(Conversations.Count - 1);
+            // Pins get their own grid, as in Messages. A search is one flat list of everything that matches.
+            var searching = query.Length > 0;
+            Sync(Pinned, searching ? [] : wanted.Where(c => c.Pinned).ToList());
+            Sync(Conversations, searching ? wanted : wanted.Where(c => !c.Pinned).ToList());
+            PinnedGrid.Visibility = Pinned.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            foreach (var tile in Pinned) tile.EnsureAvatar(_host.Media);
 
             // The Mac may now know the open conversation under a different id (a draft that
             // became real, a merged phone + email thread): follow it.
             if (_active is not null && !_rows.ContainsValue(_active))
             {
                 var successor = all.FirstOrDefault(c => c.Matches(_active.Id));
-                _active = successor is not null && _rows.TryGetValue(successor.Id, out var next) ? next : null;
+                SetActive(successor is not null && _rows.TryGetValue(successor.Id, out var next) ? next : null);
                 if (_active is null) CloseThread();
             }
             if (_active is not null)
             {
-                if (ConversationList.SelectedItem != _active && Conversations.Contains(_active))
-                    ConversationList.SelectedItem = _active;
+                // A pinned conversation is selected on its tile, not in the list.
+                var listed = Conversations.Contains(_active);
+                if (listed && ConversationList.SelectedItem != _active) ConversationList.SelectedItem = _active;
+                else if (!listed && ConversationList.SelectedItem is not null) ConversationList.SelectedItem = null;
                 ApplyHeader();
             }
         }
@@ -286,10 +325,35 @@ public sealed partial class MainWindow : Window, IMessageRowHost
         if (_pendingOpen is { } want && OpenById(want)) _pendingOpen = null;
     }
 
+    /// <summary>Make a collection hold exactly these conversations in this order, reusing each one's row.</summary>
+    private void Sync(ObservableCollection<ConversationVM> target, List<Conversation> wanted)
+    {
+        for (var i = 0; i < wanted.Count; i++)
+        {
+            var model = wanted[i];
+            if (!_rows.TryGetValue(model.Id, out var row)) _rows[model.Id] = row = new ConversationVM(model);
+            else row.Update(model);
+
+            var at = target.IndexOf(row);
+            if (at == i) continue;
+            if (at < 0) target.Insert(i, row);
+            else target.Move(at, i);
+        }
+        while (target.Count > wanted.Count) target.RemoveAt(target.Count - 1);
+    }
+
+    private void SetActive(ConversationVM? row)
+    {
+        if (_active == row) return;
+        if (_active is not null) _active.IsActive = false;
+        _active = row;
+        if (row is not null) row.IsActive = true;
+    }
+
     private void UpdateListEmpty()
     {
         var text = "";
-        if (Conversations.Count == 0 && _host.IsConfigured)
+        if (Conversations.Count == 0 && Pinned.Count == 0 && _host.IsConfigured)
         {
             text = SearchBox.Text.Trim().Length > 0 ? "No conversations match."
                 : _session?.Status.State == LinkState.Online ? "No conversations yet."
@@ -325,12 +389,105 @@ public sealed partial class MainWindow : Window, IMessageRowHost
             ApplyConversations(_latest);
             if (!_rows.TryGetValue(model.Id, out row)) return false;
         }
-        _syncing = true;
-        ConversationList.SelectedItem = row;
-        _syncing = false;
-        ConversationList.ScrollIntoView(row);
+        Select(row);
         if (row != _active) Open(row);
         return true;
+    }
+
+    /// <summary>Move the list's selection to this row; a pinned tile shows its own once it is the open one.</summary>
+    private void Select(ConversationVM? row)
+    {
+        var listed = row is not null && Conversations.Contains(row);
+        _syncing = true;
+        ConversationList.SelectedItem = listed ? row : null;
+        _syncing = false;
+        if (listed) ConversationList.ScrollIntoView(row);
+    }
+
+    private void OnPinnedClick(object sender, RoutedEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.Tag is not ConversationVM row) return;
+        Select(null);
+        if (row != _active) Open(row);
+    }
+
+    // ---------------------------------------------------------------- the conversation menu
+
+    private void OnPinnedContext(UIElement sender, ContextRequestedEventArgs e)
+    {
+        if (sender is FrameworkElement { Tag: ConversationVM row } tile) ShowConversationMenu(row, tile, e);
+    }
+
+    private void OnConversationListContext(UIElement sender, ContextRequestedEventArgs e)
+    {
+        // A right-click lands on something inside the row; the Menu key lands on the row itself.
+        for (var at = e.OriginalSource as DependencyObject; at is not null; at = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetParent(at))
+        {
+            if (at is not ListViewItem container) continue;
+            if (ConversationList.ItemFromContainer(container) is ConversationVM row) ShowConversationMenu(row, container, e);
+            return;
+        }
+    }
+
+    private void ShowConversationMenu(ConversationVM row, FrameworkElement anchor, ContextRequestedEventArgs e)
+    {
+        var c = row.Model;
+        if (c.IsDraft || _session is null) return;
+        e.Handled = true;
+
+        var menu = new MenuFlyout();
+        void Add(string text, string glyph, bool enabled, Action act)
+        {
+            var item = new MenuFlyoutItem { Text = text, Icon = new FontIcon { Glyph = glyph }, IsEnabled = enabled };
+            item.Click += (_, _) => act();
+            menu.Items.Add(item);
+        }
+
+        // Messages on the Mac can only be aimed at a one-to-one conversation for these, so groups
+        // keep whatever was set there. Reading is the exception: that is also a local mark.
+        Add(c.Pinned ? "Unpin" : "Pin", c.Pinned ? "\uE77A" : "\uE718", c.IsDirect,
+            () => Act(row, c.Pinned ? "Could not unpin on the Mac" : "Could not pin on the Mac", s => s.SetPinnedAsync(c, !c.Pinned)));
+        menu.Items.Add(new MenuFlyoutSeparator());
+        if (c.Unread > 0)
+            Add("Mark as Read", "\uE8C3", true,
+                () => Act(row, "Marked read here, but the Mac did not confirm", s => s.MarkReadEverywhereAsync(c)));
+        else
+            Add("Mark as Unread", "\uE8BD", c.IsDirect, () => MarkUnread(row));
+        Add(c.Muted ? "Show Alerts" : "Hide Alerts", c.Muted ? "\uEA8F" : "\uE7ED", c.IsDirect,
+            () => Act(row, c.Muted ? "Could not show alerts on the Mac" : "Could not hide alerts on the Mac", s => s.SetMutedAsync(c, !c.Muted)));
+
+        var options = new FlyoutShowOptions();
+        if (e.TryGetPosition(anchor, out var at)) options.Position = at;
+        menu.ShowAt(anchor, options);
+    }
+
+    private void MarkUnread(ConversationVM row)
+    {
+        // Left open, the conversation would be marked read again by the next refresh.
+        if (row == _active)
+        {
+            Select(null);
+            CloseThread();
+            _host.State.LastConversation = "";
+        }
+        Act(row, "Marked unread here, but the Mac did not confirm", s => s.MarkUnreadAsync(row.Model));
+    }
+
+    /// <summary>Run something that changes the conversation on the Mac. The sidebar has already moved; say so if the Mac refuses.</summary>
+    private async void Act(ConversationVM row, string failure, Func<BlipSession, Task> act)
+    {
+        if (_session is not { } session) return;
+        SidebarNotice.IsOpen = false;
+        try { await act(session); }
+        catch (BridgeOfflineException) { ShowSidebarNotice(row.Title, $"{failure}: the Mac is unreachable."); }
+        catch (Exception e) { ShowSidebarNotice(row.Title, $"{failure}: {e.Message.Replace("error: ", "")}"); }
+    }
+
+    private void ShowSidebarNotice(string title, string message)
+    {
+        SidebarNotice.Title = title;
+        SidebarNotice.Message = message;
+        SidebarNotice.IsOpen = true;
     }
 
     private async void OnMarkAllRead(object sender, RoutedEventArgs e)
@@ -352,7 +509,7 @@ public sealed partial class MainWindow : Window, IMessageRowHost
 
     private void Open(ConversationVM row)
     {
-        _active = row;
+        SetActive(row);
         _host.State.LastConversation = row.Id;
         _limit = FirstPage;
         ClearStaged();
@@ -372,7 +529,7 @@ public sealed partial class MainWindow : Window, IMessageRowHost
 
     private void CloseThread()
     {
-        _active = null;
+        SetActive(null);
         _messages = [];
         Items.Clear();
         ShowPane();
@@ -514,7 +671,7 @@ public sealed partial class MainWindow : Window, IMessageRowHost
     private void SendComposed()
     {
         if (_active is not { } row || _session is null) return;
-        var text = Composer.Text.Trim();
+        var text = Composer.Text.ReplaceLineEndings("\n").Trim();     // the box hands back bare carriage returns
         if (text.Length == 0 && _stagedFile is null) return;
 
         var pending = new PendingSend
@@ -743,6 +900,31 @@ public sealed partial class MainWindow : Window, IMessageRowHost
         Stage(null, item);
         Composer.Focus(FocusState.Programmatic);
     }
+
+    public void Quote(ThreadItem item)
+    {
+        Composer.Text = MessageActions.QuotedDraft(item, Composer.Text.ReplaceLineEndings("\n")).Replace("\n", "\r");
+        Composer.SelectionStart = Composer.Text.Length;
+        Composer.Focus(FocusState.Programmatic);
+    }
+
+    public async void CopyImage(WireAttachment attachment)
+    {
+        if (_host.Media is not { } media) return;
+        try
+        {
+            // The preview is what is on screen, and a format every Windows app can paste.
+            if (await media.PreviewAsync(attachment) is not { } path) return;
+            var data = new DataPackage();
+            data.SetBitmap(Windows.Storage.Streams.RandomAccessStreamReference.CreateFromFile(await StorageFile.GetFileFromPathAsync(path)));
+            Clipboard.SetContent(data);
+            Clipboard.Flush();
+        }
+        catch (BridgeOfflineException) { ShowThreadError("The Mac is unreachable, so the picture could not be fetched."); }
+        catch (Exception e) { ShowThreadError($"Could not copy that picture: {e.Message.Replace("error: ", "")}"); }
+    }
+
+    public void OpenSettings() => OnSettings(this, new RoutedEventArgs());
 
     public async void OpenAttachment(WireAttachment attachment, bool saveAs)
     {

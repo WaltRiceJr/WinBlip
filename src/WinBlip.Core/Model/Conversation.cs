@@ -4,8 +4,11 @@ using WinBlip.Core.Wire;
 namespace WinBlip.Core.Model;
 
 /// <summary>One row of the sidebar: a DM or a group, the way Messages would list it.</summary>
-public sealed class Conversation
+public sealed partial class Conversation
 {
+    [System.Text.RegularExpressions.GeneratedRegex(@"^(\+?[0-9]{3,15}|[^@\s]+@[^@\s]+)$")]
+    private static partial System.Text.RegularExpressions.Regex DirectHandle();
+
     public required string Id { get; init; }
     public IReadOnlyList<string> Aliases { get; init; } = [];
     public bool IsGroup { get; init; }
@@ -26,6 +29,12 @@ public sealed class Conversation
     /// <summary>True for a conversation the user just started that the Mac has not listed yet.</summary>
     public bool IsDraft { get; init; }
 
+    /// <summary>
+    /// A one-to-one conversation with a plain phone number or address. Pin, Hide Alerts and
+    /// Mark as Unread drive Messages on the Mac, which can only aim them at one of these.
+    /// </summary>
+    public bool IsDirect => !IsGroup && !IsDraft && DirectHandle().IsMatch(Id);
+
     public bool Matches(string? chat) =>
         chat is not null && (string.Equals(chat, Id, StringComparison.OrdinalIgnoreCase)
             || Aliases.Contains(chat, StringComparer.OrdinalIgnoreCase));
@@ -42,6 +51,9 @@ public sealed class Conversation
     };
 }
 
+/// <summary>What the user just asked for, shown at once while the Mac catches up.</summary>
+public sealed record ChatOverride(bool? Pinned = null, bool? Muted = null);
+
 public static class ConversationBuilder
 {
     /// <summary>
@@ -51,12 +63,16 @@ public static class ConversationBuilder
     /// <param name="readMarks">chat id to the newest inbound stamp this machine has shown the user.
     /// Opening a conversation here clears its dot without telling the Mac, exactly like Blip.</param>
     /// <param name="knownNames">chat id to a contact name learned earlier; filled in as names are seen.</param>
+    /// <param name="localUnread">chat ids the user marked unread on this machine.</param>
+    /// <param name="overrides">pin and alert changes that are still on their way to the Mac.</param>
     public static List<Conversation> Build(
         IReadOnlyList<WireChat> chats,
         IReadOnlyList<WireGroup>? groups,
         WireReadState? readState,
         IReadOnlyDictionary<string, string> readMarks,
-        IDictionary<string, string> knownNames)
+        IDictionary<string, string> knownNames,
+        IReadOnlySet<string>? localUnread = null,
+        IReadOnlyDictionary<string, ChatOverride>? overrides = null)
     {
         var groupById = new Dictionary<string, WireGroup>(StringComparer.OrdinalIgnoreCase);
         foreach (var g in groups ?? []) groupById[g.Chat] = g;
@@ -106,6 +122,9 @@ public static class ConversationBuilder
                 var mark = readMarks.GetValueOrDefault(c.Id);
                 if (mark is null || string.CompareOrdinal(rs.Latest ?? "", mark) > 0) unread = rs.Unread;
             }
+            if (unread == 0 && localUnread?.Contains(c.Id) == true) unread = 1;
+            var wish = overrides?.GetValueOrDefault(c.Id);
+            var pinned = wish?.Pinned ?? c.Pinned;
 
             list.Add(new Conversation
             {
@@ -119,9 +138,9 @@ public static class ConversationBuilder
                 LastTs = c.Last is null or "?" ? "" : c.Last,
                 LastFromMe = c.LastFromMe,
                 Unread = unread,
-                Pinned = c.Pinned,
-                PinOrder = c.PinOrder ?? int.MaxValue,
-                Muted = c.Muted,
+                Pinned = pinned,
+                PinOrder = pinned ? c.PinOrder ?? int.MaxValue : int.MaxValue,     // a new pin goes last
+                Muted = wish?.Muted ?? c.Muted,
                 Participants = group?.Participants ?? [],
                 ParticipantNames = names,
             });
