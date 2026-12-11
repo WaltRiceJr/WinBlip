@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/WinBlip.Core/WinBlip.Core.csproj" />
+    <Project Path="src/WinBlip/WinBlip.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/WinBlip.Core.Tests/WinBlip.Core.Tests.csproj" />
+  </Folder>
+</Solution>
