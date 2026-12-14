@@ -12,4 +12,8 @@
   <ItemGroup>
     <InternalsVisibleTo Include="WinBlip.Core.Tests" />
   </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="../../third_party/blip/bridge/*;../../third_party/blip/LICENSE;../../scripts/enrol.sh"
+                      LogicalName="Blip.%(Filename)%(Extension)" WithCulture="false" />
+  </ItemGroup>
 </Project>

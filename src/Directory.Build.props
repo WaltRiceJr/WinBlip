@@ -1,0 +1,7 @@
+<Project>
+  <PropertyGroup>
+    <Company>TrustKeeper</Company>
+    <Copyright>© 2026 TrustKeeper</Copyright>
+    <PackageProjectUrl>https://trustkeeper.org</PackageProjectUrl>
+  </PropertyGroup>
+</Project>

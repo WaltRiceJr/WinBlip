@@ -1,0 +1,39 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="WinBlip" Manufacturer="TrustKeeper" Version="$(var.Version)"
+           UpgradeCode="EDA7D138-6E7C-41AD-8F28-0C25D2F1A9CC" Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of WinBlip is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Property Id="OSBUILD">
+      <RegistrySearch Id="CurrentBuild" Root="HKLM" Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+                      Name="CurrentBuildNumber" Type="raw" Bitness="always64" />
+    </Property>
+    <Launch Condition="Installed OR (VersionNT64 AND OSBUILD &gt;= 19041)" Message="WinBlip requires Windows 10 version 2004 or later." />
+    <Icon Id="WinBlipIcon" SourceFile="src\WinBlip\Assets\winblip.ico" />
+    <Property Id="ARPPRODUCTICON" Value="WinBlipIcon" />
+    <Property Id="ARPURLINFOABOUT" Value="https://trustkeeper.org" />
+    <Property Id="ARPCOMMENTS" Value="WinBlip © 2026 TrustKeeper. Uses the Blip bridge by Fred Nix (MIT)." />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="WinBlip" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
+      <Component>
+        <File Id="WinBlipExe" Source="$(var.App)\WinBlip.exe" KeyPath="yes">
+          <Shortcut Id="StartMenu" Directory="ProgramMenuFolder" Name="WinBlip" WorkingDirectory="INSTALLFOLDER" Advertise="yes" Icon="WinBlipIcon" />
+        </File>
+      </Component>
+      <Files Include="$(var.App)\**">
+        <Exclude Files="$(var.App)\WinBlip.exe" />
+        <Exclude Files="$(var.App)\**.pdb" />
+      </Files>
+    </ComponentGroup>
+    <Feature Id="Main" Title="WinBlip">
+      <ComponentGroupRef Id="AppFiles" />
+    </Feature>
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+    <UI>
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Condition="NOT Installed" Order="5" />
+      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="5" />
+    </UI>
+  </Package>
+</Wix>

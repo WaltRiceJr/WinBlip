@@ -5,12 +5,13 @@ using WinBlip.Core.Services;
 namespace WinBlip.Services;
 
 /// <summary>
-/// Windows toasts for inbound messages. A toast opens its conversation when clicked and
-/// carries a reply box, so answering does not need the window at all.
+/// Windows toasts for inbound messages. Clicking copies a live code or opens the chat.
 /// </summary>
 public sealed class Notifier : IDisposable
 {
     private bool _registered;
+    private readonly NotificationCodes _codes = new();
+    public event Action<string, string>? CopyRequested;
 
     /// <summary>A toast (or its Reply button with an empty box) was clicked: show this conversation.</summary>
     public event Action<string>? OpenRequested;
@@ -36,7 +37,10 @@ public sealed class Notifier : IDisposable
     {
         if (!e.Arguments.TryGetValue("chat", out var chat) || string.IsNullOrEmpty(chat)) return;
         e.Arguments.TryGetValue("action", out var action);
-        if (action == "reply" && e.UserInput.TryGetValue("reply", out var text) && !string.IsNullOrWhiteSpace(text))
+        if (action == "copy" && e.Arguments.TryGetValue("key", out var key)
+            && _codes.Lookup(key, DateTime.UtcNow) is { } code)
+            CopyRequested?.Invoke(chat, code);
+        else if (action == "reply" && e.UserInput.TryGetValue("reply", out var text) && !string.IsNullOrWhiteSpace(text))
             ReplyRequested?.Invoke(chat, text.Trim());
         else
             OpenRequested?.Invoke(chat);
@@ -50,12 +54,18 @@ public sealed class Notifier : IDisposable
             var title = notice.IsGroup && notice.Sender.Length > 0 ? $"{notice.Sender} · {notice.Title}" : notice.Title;
             var body = preview ? notice.Text : "New message";
             if (body.Length > 240) body = body[..240] + "…";
+            var key = _codes.Offer(notice, DateTime.UtcNow);
             var builder = new AppNotificationBuilder()
-                .AddArgument("action", "open")
+                .AddArgument("action", key is null ? "open" : "copy")
                 .AddArgument("chat", notice.ConversationId)
-                .AddText(title)
-                .AddText(body)
-                .AddTextBox("reply", "Reply", "")
+                .AddText(key is null ? title : $"Click to copy security code · {title}")
+                .AddText(body);
+            if (key is not null)
+                builder.AddArgument("key", key)
+                    .AddButton(new AppNotificationButton("Open chat")
+                        .AddArgument("action", "open")
+                        .AddArgument("chat", notice.ConversationId));
+            builder.AddTextBox("reply", "Reply", "")
                 .AddButton(new AppNotificationButton("Send")
                     .AddArgument("action", "reply")
                     .AddArgument("chat", notice.ConversationId)

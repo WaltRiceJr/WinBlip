@@ -44,6 +44,7 @@ public sealed class ConversationVM : Observable
     public string AvatarName => _model.IsGroup || TextUtil.Initials(_model.Title).Length == 0 ? "" : _model.Title;
     public Visibility UnreadVisibility => _model.Unread > 0 ? Visibility.Visible : Visibility.Collapsed;
     public Visibility MutedVisibility => _model.Muted ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility HiddenVisibility => _model.Hidden ? Visibility.Visible : Visibility.Collapsed;
     public Visibility PinnedVisibility => _model.Pinned ? Visibility.Visible : Visibility.Collapsed;
     public Windows.UI.Text.FontWeight TitleWeight =>
         _model.Unread > 0 ? Microsoft.UI.Text.FontWeights.Bold : Microsoft.UI.Text.FontWeights.SemiBold;
@@ -61,7 +62,7 @@ public sealed class ConversationVM : Observable
 
     /// <summary>What a screen reader announces for the row.</summary>
     public override string ToString() =>
-        $"{Title}{(_model.Pinned ? ", pinned" : "")}{(_model.Unread > 0 ? ", unread" : "")}, {Time}, {Preview}";
+        $"{Title}{(_model.Pinned ? ", pinned" : "")}{(_model.Unread > 0 ? ", unread" : "")}{(_model.Hidden ? ", hidden" : "")}, {Time}, {Preview}";
 
     public ImageSource? Avatar
     {

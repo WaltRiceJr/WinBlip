@@ -146,6 +146,37 @@ public class SessionTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_hidden_conversation_is_out_of_the_count_and_returns_for_good_with_its_next_message()
+    {
+        var list = await StartedAsync();
+        var maya = list.Single(c => c.Title == "Maya Okafor");
+        var group = list.First(c => c.IsGroup);
+        Assert.True(maya.Unread > 0);
+        var before = _session.TotalUnread;
+        var store = new JsonStore<AppState>(Path.Combine(_dir, "state.json"));
+
+        _session.SetHidden(maya, true);
+        _session.SetHidden(group, true);                                               // local, so a group can be hidden too
+        Assert.True(_session.Conversations.Single(c => c.Id == maya.Id).Hidden);
+        Assert.True(_session.Conversations.Single(c => c.Id == group.Id).Hidden);
+        Assert.True(_session.TotalUnread < before);
+        Assert.Equal(2, store.Load().Hidden.Count);
+
+        // A refresh with nothing new leaves it hidden; a message brings it back and clears the mark.
+        _session.RequestRefresh();
+        await Task.Delay(400);
+        Assert.True(_session.Conversations.Single(c => c.Id == maya.Id).Hidden);
+        _demo.Receive(maya.Id, "Still on for Saturday?");
+        await Until(() => _session.Conversations.Single(c => c.Id == maya.Id).Hidden ? null : "back");
+        Assert.DoesNotContain(maya.Id, store.Load().Hidden.Keys);
+        Assert.True(_session.Conversations.Single(c => c.Id == group.Id).Hidden);
+
+        _session.SetHidden(_session.Conversations.Single(c => c.Id == group.Id), false);
+        Assert.False(_session.Conversations.Single(c => c.Id == group.Id).Hidden);
+        Assert.Empty(store.Load().Hidden);
+    }
+
+    [Fact]
     public async Task Text_rides_stdin_never_argv_and_the_push_channel_brings_it_back()
     {
         var maya = (await StartedAsync())[0];

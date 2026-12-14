@@ -185,6 +185,13 @@ public sealed class DemoTransport : ITransport
         return Task.FromResult<IStreamSession>(new DemoSession(this, pipe));
     }
 
+    /// <summary>Someone writes in, as if they had just sent it.</summary>
+    public void Receive(string chat, string text)
+    {
+        lock (_gate) In(chat, DateTime.UtcNow, text, read: false);
+        Tick();
+    }
+
     private void Tick()
     {
         Pipe[] watchers;

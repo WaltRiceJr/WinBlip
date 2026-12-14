@@ -99,32 +99,7 @@ else {
         Copy-Item "$KeyPath.pub" (Join-Path $stage "winblip.pub")
 
         # What runs on the Mac. Kept in a file so nothing has to survive two layers of quoting.
-        $remote = @'
-#!/bin/bash
-set -euo pipefail
-stage="$(cd "$(dirname "$0")" && pwd)"
-trap 'rm -rf "$stage"' EXIT
-if [ ! -f "$HOME/.blip/bin/blip-dispatch" ] || [ "${1:-}" = "--upgrade" ]; then
-  perl -pi -e 's/\r$//' "$stage"/bridge/*        # in case the checkout came from Windows
-  bash "$stage/bridge/install.sh" --no-check
-else
-  echo "A Blip bridge is already installed in ~/.blip/bin; left as it is."
-fi
-mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
-keys="$HOME/.ssh/authorized_keys"
-[ -f "$keys" ] || (umask 077 && : > "$keys")
-pub="$(tr -d '\r\n' < "$stage/winblip.pub")"
-body="$(printf '%s' "$pub" | awk '{print $2}')"
-if [ -z "$body" ]; then echo "winblip.pub is not a public key" >&2; exit 1; fi
-if grep -qF "$body" "$keys"; then
-  echo "This PC's key is already in authorized_keys."
-else
-  [ -e "$keys.before-winblip" ] || cp -p "$keys" "$keys.before-winblip"
-  [ ! -s "$keys" ] || [ -z "$(tail -c1 "$keys")" ] || printf '\n' >> "$keys"
-  printf 'restrict,command="$HOME/.blip/bin/blip-dispatch" %s\n' "$pub" >> "$keys"
-  echo "Added this PC's key to authorized_keys, restricted to the Blip tools."
-fi
-'@
+        $remote = Get-Content -LiteralPath (Join-Path $PSScriptRoot "enrol.sh") -Raw
         [IO.File]::WriteAllText((Join-Path $stage "enrol.sh"), ($remote -replace "`r", ""), (New-Object Text.UTF8Encoding $false))
 
         $remoteDir = "." + (Split-Path -Leaf $stage)      # a fresh name each run: scp would nest into a leftover
@@ -134,7 +109,7 @@ fi
         & scp.exe -q -r -P $Port @pwOpts $stage "${target}:$remoteDir"
         if ($LASTEXITCODE -ne 0) { throw "could not copy to the Mac. Is Remote Login on, and are the name and password right?" }
         $arg = ""; if ($UpgradeBridge) { $arg = " --upgrade" }
-        & ssh.exe -p $Port @pwOpts $target "bash $remoteDir/enrol.sh$arg"
+        & ssh.exe -p $Port @pwOpts $target "bash $remoteDir/enrol.sh$arg; result=`$?; rm -rf $remoteDir; exit `$result"
         if ($LASTEXITCODE -ne 0) { throw "the install step on the Mac failed (see above)" }
     }
     finally { Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue }

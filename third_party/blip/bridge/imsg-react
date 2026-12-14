@@ -1,0 +1,1588 @@
+#!/usr/bin/env python3
+"""imsg-react — add or remove one classic or exact-emoji tapback on one message.
+
+    imsg-react --guid <GUID> love             dry run: say what would happen
+    imsg-react --guid <GUID> love --yes       add ❤️ (nothing to do if it is there)
+    imsg-react --guid <GUID> love --remove --yes
+
+Tapbacks: love like dislike laugh emphasize question.
+Custom emoji: --emoji-stdin reads bounded JSON {"emoji":"…","name":"…"}.
+The optional name only searches; an exact Unicode AX identity must match
+before pressing, and type 2006/3006 plus associated_message_emoji verifies it.
+
+The old note said sending a tapback needs SIP off. That was true of code
+injection; it is not true of Accessibility. Every rendered bubble in Messages'
+transcript exposes the tapbacks as AX custom actions ("Heart", "Thumbs up", ...)
+and performing one does what the tapback menu does — measured on macOS 26.6,
+SIP on, under the Accessibility grant imsg-read already holds. Going through
+Messages means the tapback syncs like one sent from the phone.
+
+macOS 27 took those actions off the bubbles (measured 27.0.1: a bubble offers
+"Tapback Details…", "Reply…", "Copy" and the like, none of the six). Performing
+"Tapback Details…" opens the Tapback Picker on that bubble, any bubble, with the
+six as buttons of the same names (measured 27.2). The picker names the message
+it opened on, and nothing is pressed unless that is the target's text. chat.db
+still decides success.
+
+macOS 27.2 custom emoji use public native AX APIs to find the presentation
+and its detached CharacterPalette. A result must expose the exact sequence
+twice (glyph wrapper and enabled static-text child). That wrapper's AXPress
+is ignored on 27.2, so one frame-stable, globally hit-tested click selects it.
+The target, main window/title, presentation and glyph are revalidated first.
+Live self-thread receipts verified add, replace, remove and a ZWJ sequence;
+see docs/reactions.md for the limits and tests. Never retry after a gesture.
+
+How one run goes:
+  1. chat.db names the target: the message's text, its side, its minute, and
+     how many identical bubbles (same text, side and minute) sit below it;
+     Recently Deleted rows are not drawn, so they are not counted.
+     This account's tapback on the message is read from chat.db too, so an
+     add that is already there, or a remove that is not, exits 0 untouched.
+     The AX action toggles; deciding from chat.db is what keeps it from
+     undoing something.
+  2. Messages opens the conversation (imsg-read's address/groupid URL) and the
+     bubble is found among the rendered ones by that description, paging the
+     transcript up at most MAX_PAGES_UP pages. Nothing is performed while
+     searching.
+  3. The action is performed once, by its exact name, and never in the pass
+     that scrolled: AX elements are addressed by their place in the tree,
+     and a scroll renumbers the rows, so the same path can then name the
+     neighbour. A pass that finds the bubble brings it into view and notes
+     its frame; the press comes on a later pass that finds it at that same
+     frame, reading its action, and then its label and frame in one Apple
+     event, just before ("unsettled" after MAX_SETTLES passes that saw it
+     move, "moved" if the last read disagrees; nothing is performed either
+     way). An identical bubble that slides onto that very frame in between
+     is invisible to AX; the stray check below names it. A bubble that
+     does not offer that name is reported ("not-offered", with what it does
+     offer) and left alone: Apple is free to rename a localized action in a
+     point release, and the neighbouring action is never a substitute.
+  4. chat.db is the referee. Success means a new tapback row from this
+     account, of the requested type, appeared on the message within ROW_WAIT
+     seconds. The screen proves nothing. Paging for the bubble stops after
+     RUN_LIMIT seconds.
+
+No retry. A press with no row after ROW_WAIT → exit 75, "no-row"; a second
+press could land after a late first row and toggle it back. A new row of this
+account on ANOTHER message in the conversation ends the run on any outcome,
+success or error: exit 75, "stray", with that message's GUID. The other person
+can see it, so it is named, never left as "no-row" or behind another error.
+An osascript that times out or fails mid-run may have pressed anyway, so
+chat.db is asked the same way: a row on the target is success, one elsewhere
+a stray, none the error.
+
+Consent: over ssh, nothing touches System Events until TCC.db shows it is
+already allowed; a prompt at an empty Mac becomes a denial (#36). Exit 77.
+
+Refused before Messages is touched: tapback rows, messages without text,
+attachments, links, and rich-link / app cards (their AX labels differ).
+Custom emoji use an exact bubble action or picker identity, never a guessed
+index, image sticker, or typed message. If Messages does not expose that
+identity, the operation fails visibly without pressing.
+
+Enabled from Linux by tapbacks=on in bridge.conf (the shim refuses otherwise).
+Message text never rides argv: it goes to osascript on stdin.
+
+Output: one JSON line on stdout; a reason on stderr when it fails.
+Exit: 0 done or nothing to do · 1 not-offered · 64 usage · 65 unsupported
+target · 69 Messages or chat.db unavailable · 70 a bug in this tool (the
+exception is named) · 75 unverified (not-rendered, ambiguous, unsettled,
+moved, no-row, stray, unexpected row, timeout, osascript, busy) · 77
+Accessibility or, over ssh, Automation → System Events not granted yet.
+"""
+import argparse
+import contextlib
+import datetime as dt
+import importlib.machinery
+import importlib.util
+import json
+import os
+import platform
+import re
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import unicodedata
+import urllib.parse
+
+APPLE_EPOCH = 978307200
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+# name -> (AX action name on an English-language Mac, tapback kind: 2000 + kind adds, 3000 + kind removes)
+TAPBACKS = {
+    "love": ("Heart", 0),
+    "like": ("Thumbs up", 1),
+    "dislike": ("Thumbs down", 2),
+    "laugh": ("Ha ha!", 3),
+    "emphasize": ("Exclamation mark", 4),
+    "question": ("Question mark", 5),
+}
+ACTIONS = [a for a, _ in TAPBACKS.values()]
+PICKER_SIGN = "Tapback Details…"   # a macOS 27 bubble: this action, none of ACTIONS
+TAPBACKS_BY_KIND = {k: a for a, k in TAPBACKS.values()}
+
+MAX_PAGES_DOWN = 3   # a transcript parked above the newest message
+MAX_PAGES_UP = 6     # how far back a target may sit
+ROW_WAIT = 30.0      # seconds; a tapback lands in chat.db in 1-3 s, but a late stray must still be seen
+MAX_SETTLES = 3      # passes that find the bubble moved since the last one before giving up ("unsettled")
+SETTLE_PAUSE = 0.5   # seconds between them, for a scroll to finish
+RUN_LIMIT = 60.0     # paging stops here (the longest run measured took 33 s); read push waits 150 s for the lock
+JXA_TIMEOUT = 45     # one scan or page; they take 1-3 s
+SELF_TWIN_NS = 3_000_000_000   # a self-thread echo is written within 3 s of its sent row
+LATER_SCAN = 5000   # later rows checked for an identical HH:MM twin; at the cap, refuse (exit 75)
+
+EX_NOT_OFFERED, EX_USAGE, EX_UNSUPPORTED, EX_UNAVAILABLE, EX_SOFTWARE, EX_TEMPFAIL, EX_NOPERM = 1, 64, 65, 69, 70, 75, 77
+# osascript errors that may come after the action went through
+MAYBE_PERFORMED = {"timeout", "osascript", "perform-failed"}
+NOT_OPENED = {"unsettled", "not-rendered", "ambiguous", "not-offered", "no-conversation"}
+
+USER_TCC = os.path.expanduser("~/Library/Application Support/com.apple.TCC/TCC.db")
+SSH_CLIENT = "/usr/libexec/sshd-keygen-wrapper"   # the TCC client every ssh session runs as
+
+
+class Stop(Exception):
+    """End the run with one JSON result and an exit code."""
+
+    def __init__(self, code: str, exit_code: int, why: str = "", **extra):
+        super().__init__(why or code)
+        self.result = {"ok": False, "code": code, **extra}
+        self.exit_code = exit_code
+        self.why = why
+
+
+def sibling(name: str):
+    """A tool beside us, loaded as a module. imsg owns text decoding and
+    conversation clusters, imsg-read owns the Messages lock and conversation
+    selection, imsg-send owns self-handle detection: asked, not copied."""
+    loader = importlib.machinery.SourceFileLoader(f"blip_react_{name.replace('-', '_')}", os.path.join(HERE, name))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+# ------------------------------------------------------------------ chat.db
+
+def norm(s: str) -> str:
+    return re.sub(r"\s+", " ", (s or "").replace("￼", "")).strip()
+
+
+def hhmm(apple_ns: int) -> str:
+    """The minute the transcript labels a bubble with, in the Mac's local time."""
+    return dt.datetime.fromtimestamp(apple_ns / 1e9 + APPLE_EPOCH).strftime("%H:%M")
+
+
+def strip_assoc(guid: str) -> str:
+    """'p:0/ABC' / 'bp:ABC' / 'ABC' → 'ABC' (same rule as imsg's enrich)."""
+    guid = guid or ""
+    if "/" in guid:
+        return guid.rsplit("/", 1)[1]
+    if ":" in guid:
+        return guid.split(":", 1)[1]
+    return guid
+
+
+MSG_COLS = """m.ROWID, m.guid, m.text, m.attributedBody, m.is_from_me, m.date, m.item_type,
+              m.associated_message_type, m.balloon_bundle_id, m.payload_data, m.cache_has_attachments"""
+
+# A link turns the bubble into a preview card whose label is "<title>, <host>"
+# (with optional ", N image") or "<host>", even with no balloon_bundle_id.
+LINK = re.compile(r"://|\bwww\.", re.I)
+URL_RE = re.compile(r"(?:https?://[^\s<>()]+|\bwww\.[^\s<>()]+)", re.I)
+URL_BALLOON = "URLBalloonProvider"
+
+
+def _is_url_balloon(row) -> bool:
+    return str(row["balloon_bundle_id"] or "").endswith(URL_BALLOON)
+
+
+def _url_hosts(urls: list[str]) -> list[str]:
+    hosts: list[str] = []
+    for raw in urls:
+        u = str(raw or "").strip().rstrip(".,;:!?)")
+        if not u:
+            continue
+        if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", u):
+            u = "https://" + u
+        try:
+            host = (urllib.parse.urlparse(u).hostname or "").lower()
+        except ValueError:
+            continue
+        if host.startswith("www."):
+            host = host[4:]
+        if host and host not in hosts:
+            hosts.append(host)
+    return hosts
+
+
+def _extract_urls(text: str) -> list[str]:
+    return [m.group(0).rstrip(".,;:!?)") for m in URL_RE.finditer(text or "")]
+
+
+def _link_info(row, imsg, text: str) -> dict | None:
+    """Link/card matching metadata for URLBalloonProvider or URL-containing rows."""
+    if _is_url_balloon(row):
+        parse = getattr(imsg, "_parse_rich_link", None)
+        rich = parse(row["payload_data"]) if callable(parse) and row["payload_data"] else None
+        urls = ([rich["url"]] if isinstance(rich, dict) and rich.get("url") else []) + _extract_urls(text)
+        hosts = _url_hosts(urls)
+        title = norm(rich.get("title", "")) if isinstance(rich, dict) else ""
+        if not hosts and not title:
+            return None
+        return {"hosts": hosts, "title": title}
+    if LINK.search(text):
+        hosts = _url_hosts(_extract_urls(text))
+        if hosts:
+            return {"hosts": hosts, "title": ""}
+    return None
+
+
+def _same_link_bubble(row, imsg, target_text: str, target_link: dict) -> bool:
+    """True when another bubble on the same side/minute could match the same link target."""
+    other_text = norm(imsg.message_text(row))
+    if target_text and other_text == target_text:
+        return True
+    other_link = _link_info(row, imsg, other_text)
+    if not other_link:
+        return False
+    if target_link.get("hosts") and other_link.get("hosts"):
+        if set(target_link["hosts"]) & set(other_link["hosts"]):
+            return True
+    if target_link.get("title") and other_link.get("title") and target_link["title"] == other_link["title"]:
+        return True
+    return False
+# What a reacted bubble's label adds after its text, measured on 27.2 ("2 reactions,
+# You laughed at this", "Ann loved this", "Ann reacted with 🪿", plus ChatKit's
+# multi-reaction group forms: "3 reactions, Latest: Ann loved this" and tallies
+# like "3 reactions, 2 hearts, 1 thumb up" after a count). The JXA bodyIs twin
+# must match. A sender is never "I", so a real "ok, I loved this" stays its own
+# text; only the time, side and ordinal tell "ok" from a real "ok, Ann loved this".
+_ACTOR_REACTION = (
+    r"(?:Latest: (?!I )[^,]+|(?!Latest: )(?!I )[^,]+) "
+    r"(?:(?:loved|liked|disliked|laughed at|emphasized|questioned) this|reacted with [^,]+)"
+)
+_TALLY = r"\d+ (?:hearts?|thumbs? up|thumbs? down|laughs?|exclamation marks?|question marks?|stickers?)"
+_REACTION = rf"(?:\d+ reactions?|{_ACTOR_REACTION})"
+_REACTED_ITEM = rf"(?:{_REACTION}|{_TALLY})"
+REACTED = re.compile(rf"(?:\d+ reactions?(?:, {_REACTED_ITEM})*|{_ACTOR_REACTION}(?:, {_REACTION})*)")
+
+# A bubble: a real message, not a tapback row. Same filter the transcript uses.
+BUBBLE = "m.item_type = 0 AND (m.associated_message_type IS NULL OR m.associated_message_type < 2000 OR m.associated_message_type >= 4000)"
+
+
+# Recently Deleted rows stay in chat.db; imsg's cluster lookup already needs this table.
+SHOWN = "m.ROWID NOT IN (SELECT message_id FROM chat_recoverable_message_join)"
+
+
+def bubbles(con, chats: list, where: str, order: str, params=()):
+    """The conversation's bubbles (all its chat rows) matching `where`.
+    Recently Deleted rows are left out: Messages does not draw them, and
+    counted as look-alikes they would move the aim to another bubble."""
+    return con.execute(
+        f"""SELECT {MSG_COLS} FROM message m JOIN chat_message_join j ON j.message_id = m.ROWID
+             WHERE j.chat_id IN ({','.join('?' * len(chats))}) AND {BUBBLE} AND {SHOWN} AND {where}
+             ORDER BY {order}""", (*chats, *params))
+
+
+def resolve(con, imsg, guid: str, self_handles: list, allow_links: bool = True) -> dict:
+    """Everything the run needs to know about the target, from chat.db alone.
+    Raises Stop for a message this tool does not act on."""
+    row = con.execute(
+        f"""SELECT {MSG_COLS}, c.ROWID AS chat_rowid, c.chat_identifier, c.style
+              FROM message m
+              JOIN chat_message_join j ON j.message_id = m.ROWID
+              JOIN chat c ON c.ROWID = j.chat_id
+             WHERE m.guid = ?""", (guid,)).fetchone()
+    if not row:
+        raise Stop("no-such-message", EX_UNSUPPORTED, "no message with that GUID")
+    if row["item_type"] != 0 or (row["associated_message_type"] or 0) in range(2000, 4000):
+        raise Stop("unsupported", EX_UNSUPPORTED, "that row is not a message bubble")
+    is_url_card = _is_url_balloon(row)
+    if row["balloon_bundle_id"] and not (allow_links and is_url_card):
+        raise Stop("unsupported", EX_UNSUPPORTED, "app cards are not supported yet")
+    if row["cache_has_attachments"] and not (allow_links and is_url_card):
+        raise Stop("unsupported", EX_UNSUPPORTED, "attachments are not supported yet")
+    text = norm(imsg.message_text(row))
+    if not allow_links and LINK.search(text):
+        raise Stop("unsupported", EX_UNSUPPORTED, "messages with a link are not supported yet")
+    link = _link_info(row, imsg, text) if allow_links else None
+    if is_url_card and not link:
+        raise Stop("unsupported", EX_UNSUPPORTED, "link card has no URL or title")
+    if not text and not link:
+        raise Stop("unsupported", EX_UNSUPPORTED, "the message has no text")
+    if not link and any(REACTED.fullmatch(text[i + 2:]) for i in range(len(text)) if text[i:i+2] == ", "):
+        raise Stop("ambiguous-text", EX_UNSUPPORTED, "message text resembles a reaction annotation; nothing was sent")
+
+    cluster_map = getattr(imsg, "_group_cluster_map", None)
+    clusters = cluster_map(con) if callable(cluster_map) else {}
+    canon = clusters.get(row["chat_identifier"], row["chat_identifier"])
+    ids = imsg.chat_cluster_ids(con, row["chat_identifier"])
+    chats = [r[0] for r in con.execute(
+        f"SELECT ROWID FROM chat WHERE chat_identifier IN ({','.join('?' * len(ids))})", ids)]
+
+    # Self-thread: every message is one sent row plus inbound echoes written
+    # within the same few seconds. The transcript draws one bubble, on the
+    # sent side, and a tapback may land on any of the rows. Aim at the sent
+    # row, accept a tapback row on any of them.
+    guids = [row["guid"]]
+    from_me = bool(row["is_from_me"])
+    date, rowid = row["date"], row["ROWID"]
+    self_thread = row["style"] != 43 and (row["chat_identifier"] in self_handles or canon in self_handles)
+    if self_thread:
+        twins = [t for t in bubbles(con, chats, "ABS(m.date - ?) < ?", "m.is_from_me DESC, m.date, m.ROWID",
+                                    (date, SELF_TWIN_NS))
+                 if (norm(imsg.message_text(t)) == text if not link else _same_link_bubble(t, imsg, text, link))]
+        guids = list(dict.fromkeys([row["guid"]] + [t["guid"] for t in twins]))
+        sent = next((t for t in twins if t["is_from_me"]), None)
+        if sent:
+            from_me, date, rowid = True, sent["date"], sent["ROWID"]
+
+    # Bubbles below the target that look exactly like it (same side, HH:MM
+    # and text). The transcript labels a bubble with its time of day only, so
+    # a twin on a LATER DAY at the same HH:MM is just as identical to the scan
+    # as one in the same minute: counting stopped at the first new minute,
+    # the ordinal stayed 0, and the newest-first scan reacted to the later
+    # twin (review of #116, 2026-09-30). Count across every later row. The
+    # transcript orders by (date, ROWID); self-thread echoes can share a
+    # nanosecond, so the tie-break matters.
+    minute = hhmm(date)
+    ordinal = 0
+    scanned = 0
+    for r in bubbles(con, chats, "m.is_from_me = ? AND (m.date > ? OR (m.date = ? AND m.ROWID > ?))",
+                     f"m.date, m.ROWID LIMIT {LATER_SCAN}", (int(from_me), date, date, rowid)):
+        scanned += 1
+        if hhmm(r["date"]) != minute or r["guid"] in guids:
+            continue
+        if link:
+            if _same_link_bubble(r, imsg, text, link):
+                ordinal += 1
+        elif (norm(imsg.message_text(r)) == text or (norm(imsg.message_text(r)).startswith(text + ", ") and REACTED.fullmatch(norm(imsg.message_text(r))[len(text) + 2:]))):
+            ordinal += 1
+    # A twin past the scan window would go uncounted and the count would land
+    # on a neighbour. Refuse rather than guess.
+    if scanned >= LATER_SCAN:
+        raise Stop("ambiguous", EX_TEMPFAIL, f"more than {LATER_SCAN} later messages on this side; cannot rule out an identical bubble")
+
+    # The bottom check compares the lowest rendered text bubble with the
+    # newest text message: pictures, cards and links have no text label to
+    # compare.
+    newest = None
+    for r in bubbles(con, chats, "NOT m.cache_has_attachments AND m.balloon_bundle_id IS NULL",
+                     "m.date DESC, m.ROWID DESC LIMIT 50"):
+        body = norm(imsg.message_text(r))
+        if body and not LINK.search(body):
+            newest = r
+            break
+    newest = newest or dict(row, date=date, is_from_me=from_me)
+    return {
+        "guids": guids, "chats": chats, "text": text, "link": link, "from_me": from_me, "hhmm": minute, "ordinal": ordinal,
+        "chat": canon, "self_thread": self_thread,
+        "newest": {"text": norm(imsg.message_text(newest)) or text, "from_me": bool(newest["is_from_me"]),
+                   "hhmm": hhmm(newest["date"])},
+    }
+
+
+def my_rows(con, guids: list, self_handles: list, since: int = 0) -> list:
+    """This account's tapback rows on the target, oldest first. "This
+    account" is is_from_me, or a self handle: in the self-thread Messages
+    writes the tapback as an inbound echo from your own address."""
+    handles = list(self_handles) or [""]
+    aimed = " OR ".join("m.associated_message_guid LIKE '%' || ?" for _ in guids)
+    has_emoji = any(r[1] == "associated_message_emoji" for r in con.execute("PRAGMA table_info(message)"))
+    emoji_col = "m.associated_message_emoji" if has_emoji else "NULL"
+    return [dict(r) for r in con.execute(
+        f"""SELECT m.ROWID, m.associated_message_type AS type, m.associated_message_guid AS ag, m.date,
+                   {emoji_col} AS emoji
+              FROM message m LEFT JOIN handle h ON h.ROWID = m.handle_id
+             WHERE m.associated_message_type BETWEEN 2000 AND 3999 AND m.date > ? AND ({aimed})
+               AND (m.is_from_me = 1 OR h.id IN ({','.join('?' * len(handles))}))
+             ORDER BY m.date, m.ROWID""", (since, *guids, *handles))
+        if strip_assoc(r["ag"]) in guids]
+
+
+def stray(con, target: dict, self_handles: list, since: int):
+    """Stop if a tapback row of this account newer than `since` sits on
+    another message in the conversation. It is the one failure the other
+    person sees, so it is named ("stray", its GUID), never left as "no-row"
+    or hidden behind another error, and never taken back here. The row may add
+    or remove, or be one made on the phone meanwhile, so the reason says only
+    that one of yours changed."""
+    handles = list(self_handles) or [""]
+    for r in con.execute(
+            f"""SELECT m.associated_message_guid AS ag FROM message m
+                  JOIN chat_message_join j ON j.message_id = m.ROWID
+                  LEFT JOIN handle h ON h.ROWID = m.handle_id
+                 WHERE j.chat_id IN ({','.join('?' * len(target["chats"]))})
+                   AND m.associated_message_type BETWEEN 2000 AND 3999 AND m.date > ?
+                   AND (m.is_from_me = 1 OR h.id IN ({','.join('?' * len(handles))}))""",
+            (*target["chats"], since, *handles)):
+        if strip_assoc(r["ag"]) not in target["guids"]:
+            raise Stop("stray", EX_TEMPFAIL, "a tapback of yours changed on another message; check it in Messages",
+                       guid=strip_assoc(r["ag"]))
+
+
+def current_kind(rows: list):
+    """The tapback kind this account has on the message now, or None. The
+    latest row wins, as it does on the read path (imsg's enrich)."""
+    if not rows:
+        return None
+    t = rows[-1]["type"]
+    return t - 2000 if t < 3000 else None
+
+
+def plan(current, kind: int, remove: bool):
+    """The row type this run must produce, or None when there is nothing to do.
+    Adding a kind replaces any other: Messages keeps one tapback per person."""
+    if remove:
+        return 3000 + kind if current == kind else None
+    return None if current == kind else 2000 + kind
+
+
+def emoji_plan(rows: list, emoji: str, remove: bool):
+    """2006 alone is insufficient: two different emoji share that row type."""
+    current = rows[-1] if rows else {}
+    same = current.get("type") == 2006 and current.get("emoji") == emoji
+    return (3006 if same else None) if remove else (None if same else 2006)
+
+
+def read_emoji(stream) -> dict:
+    """Content stays on bounded stdin. A label is search metadata, never an action identity."""
+    raw = stream.read(2049)
+    if len(raw) > 2048:
+        raise Stop("usage", EX_USAGE, "emoji request is too large")
+    try:
+        data = json.loads(raw)
+    except (ValueError, UnicodeError):
+        raise Stop("usage", EX_USAGE, "expected one emoji request on stdin")
+    emoji = data.get("emoji") if isinstance(data, dict) else None
+    name = data.get("name", "") if isinstance(data, dict) else None
+    # The exact sequence is additionally checked by Messages' identity and
+    # chat.db. Reject prose/control chars before any database or UI access.
+    if (not valid_emoji(emoji)
+            or not isinstance(name, str) or len(name) > 160
+            or any(unicodedata.category(c).startswith("C") for c in name)):
+        raise Stop("usage", EX_USAGE, "expected one emoji sequence and an optional search name")
+    return {"emoji": emoji, "name": name}
+
+
+def valid_emoji(value) -> bool:
+    """Single bounded emoji sequence; same grammar as tapback-actions.ts."""
+    if not isinstance(value, str) or not 1 <= len(value.encode("utf-16-le", "surrogatepass")) // 2 <= 64:
+        return False
+    if re.fullmatch(r"[\U0001f1e6-\U0001f1ff]{2}|[0-9#*]\ufe0f?\u20e3", value):
+        return True
+    base = (r"[\U0001f000-\U0001f1e5\U0001f200-\U0001f3fa\U0001f400-\U0001faff\u2600-\u27bf"
+            r"\u00a9\u00ae\u203c\u2049\u2122\u2139\u2194-\u2199\u21a9\u21aa"
+            r"\u231a\u231b\u2328\u23cf\u23e9-\u23f3\u23f8-\u23fa\u24c2"
+            r"\u25aa\u25ab\u25b6\u25c0\u25fb-\u25fe\u2934\u2935\u2b05-\u2b07"
+            r"\u2b1b\u2b1c\u2b50\u2b55\u3030\u303d\u3297\u3299]")
+    unit = base + r"[\ufe0e\ufe0f]?[\U0001f3fb-\U0001f3ff]?"
+    if re.fullmatch(r"\U0001f3f4[\ufe0e\ufe0f]?[\U000e0020-\U000e007e]+\U000e007f", value):
+        return True
+    return re.fullmatch(unit + r"(?:\u200d" + unit + r")*", value) is not None
+
+
+def answer(con, target: dict, self_handles: list, since: int, pause=0.2):
+    """chat.db's verdict on the one press: this account's first tapback row
+    on the target newer than `since`, or None after ROW_WAIT seconds. Every
+    look checks for a stray first, success included: a press that went to a
+    neighbour is the failure the other person sees, and its row can be late."""
+    end = time.monotonic() + ROW_WAIT
+    while True:
+        stray(con, target, self_handles, since)
+        rows = my_rows(con, target["guids"], self_handles, since)
+        if rows or time.monotonic() >= end:
+            return rows[0] if rows else None
+        time.sleep(pause)
+
+
+def apple_now() -> int:
+    return int((time.time() - APPLE_EPOCH) * 1e9)
+
+
+# ------------------------------------------------------------ Accessibility
+
+# One `entire contents` fetch, classified by the specifier string (no round
+# trip per element), one bulk read of the rows' labels, then attribute reads
+# only for the rows that matter: System Events costs ~70 ms per read. The
+# request (text included) arrives on stdin; argv carries none of it.
+JXA = r"""
+ObjC.import("Foundation");
+const se = Application("System Events");
+const proc = se.processes.byName("Messages");
+function safe(f, d) { try { const v = f(); return v === undefined ? d : v; } catch (e) { return d; } }
+function win() { return proc.windows[0]; }
+function norm(s) { return String(s || "").replace(/￼/g, "").replace(/\s+/g, " ").trim(); }
+function actionNames(el) { return (safe(() => el.actions.description(), []) || []).map(String); }
+function frame(el) {
+  const p = safe(() => el.position(), [0, 0]), s = safe(() => el.size(), [0, 0]);
+  return { x: p[0], y: p[1], w: s[0], h: s[1], key: [p[0], p[1], s[0], s[1]].join(",") };
+}
+// A bubble label reads "Sender, body, HH:MM"; once it carries tapbacks,
+// "2 reactions, You laughed at this, Ann loved this" sits before the time.
+// 12-hour clocks too.
+function parseLabel(d) {
+  const m = d.match(/^([\s\S]*), (\d{1,2})[:.](\d{2})(?:\s*([AP]M))?$/);   // a body can span lines
+  if (!m) return null;
+  let h = parseInt(m[2], 10);
+  if (m[4] === "PM" && h < 12) h += 12;
+  if (m[4] === "AM" && h === 12) h = 0;
+  return { time: (h < 10 ? "0" : "") + h + ":" + m[3], body: norm(m[1].replace(/^[^,]*, /, "").replace(/^Reply…, /, "")) };
+}
+// Exactly the text, or the text followed by the tapback annotation, which
+// opens with its count: "ok" must not match a neighbouring "ok, see you", nor
+// "ok, I loved this".
+function bodyIs(body, want) {
+  if (body === want) return true;
+  if (!body.startsWith(want + ", ")) return false;
+  return /^(?:\d+ reactions?(?:, (?:\d+ (?:reactions?|hearts?|thumbs? up|thumbs? down|laughs?|exclamation marks?|question marks?|stickers?)|(?:Latest: (?!I )[^,]+|(?!Latest: )(?!I )[^,]+) (?:(?:loved|liked|disliked|laughed at|emphasized|questioned) this|reacted with [^,]+)))*|(?:Latest: (?!I )[^,]+|(?!Latest: )(?!I )[^,]+) (?:(?:loved|liked|disliked|laughed at|emphasized|questioned) this|reacted with [^,]+)(?:, (?:\d+ reactions?|(?:Latest: (?!I )[^,]+|(?!Latest: )(?!I )[^,]+) (?:(?:loved|liked|disliked|laughed at|emphasized|questioned) this|reacted with [^,]+)))*)$/
+    .test(body.slice(want.length + 2));
+}
+function stripReactionSuffix(body) {
+  for (let i = body.indexOf(", "); i >= 0; i = body.indexOf(", ", i + 2)) {
+    if (bodyIs(body, body.slice(0, i))) return body.slice(0, i);
+  }
+  return body;
+}
+function linkBodyIs(body, q) {
+  if (q.text && bodyIs(body, q.text)) return true;
+  const clean = stripReactionSuffix(body).replace(/, \d+ (?:images?|videos?|icons?|attachments?)$/i, "").trim();
+  const lower = clean.toLowerCase();
+  const title = q.link && q.link.title ? norm(q.link.title) : "";
+  const hosts = (q.link && q.link.hosts) || [];
+  if (title && (clean === title || hosts.some(h => lower === (title + ", " + h).toLowerCase()))) return true;
+  return hosts.some(h => lower === h || lower.endsWith(", " + h));
+}
+function matchesTarget(body, q) {
+  return q.link ? linkBodyIs(body, q) : bodyIs(body, q.text);
+}
+// The transcript is one group whose child groups are the message rows, each
+// labelled like its bubble; their labels come in bulk reads, since one AX
+// read per element costs ~70 ms. A row holds the live bubble somewhere below
+// it, at a depth that varies by kind; the row itself offers only scrolling
+// and the menu (see LIVE).
+function collect(q) {
+  const all = win().entireContents();
+  // A picture's live bubble is a button below its row (imsg-reply, 27.2).
+  const kinds = q && q.picture ? /\.(groups|uiElements|buttons)\.at\(\d+\)$/ : /\.(groups|uiElements)\.at\(\d+\)$/;
+  const paths = all.map(el => Automation.getDisplayString(el));
+  const at = {}, kids = {}, fields = [];
+  paths.forEach((s, i) => {
+    at[s] = i;
+    if (/ConversationList/.test(s)) return;
+    if (/\.textFields\.at\(\d+\)$/.test(s)) fields.push(all[i]);
+    const m = s.match(/^(.*)\.groups\.at\((\d+)\)$/);
+    if (m) (kids[m[1]] = kids[m[1]] || []).push(i);
+  });
+  // Parents by child count: once no parent left has more children than the
+  // best has labels, none can beat it. Usually one read.
+  let rows = [];
+  const parents = Object.keys(kids).filter(p => p in at).sort((a, b) => kids[b].length - kids[a].length);
+  for (const parent of parents) {
+    if (kids[parent].length <= rows.length) break;
+    const pid = String(safe(() => all[at[parent]].attributes.byName("AXIdentifier").value(), "") || "");
+    if (pid === "ConversationList") continue;
+    const labels = safe(() => all[at[parent]].groups.description(), []) || [];
+    const found = [];
+    for (const i of kids[parent]) {
+      const k = parseInt(paths[i].match(/\.at\((\d+)\)$/)[1], 10);
+      const L = parseLabel(String(labels[k] || ""));
+      if (L) found.push({ el: all[i], path: paths[i], L });
+    }
+    if (found.length > rows.length) rows = found;
+    if (pid === "TranscriptCollectionView" && found.length > 0) break;
+  }
+  // copies(row): the elements under the row (and the row) carrying its label.
+  const copies = row => {
+    const out = [];
+    paths.forEach((s, i) => {
+      if (s !== row.path && !(s.startsWith(row.path + ".") && kinds.test(s))) return;
+      const L = parseLabel(String(safe(() => all[i].description(), "") || ""));
+      if (L && L.time === row.L.time && L.body === row.L.body) out.push(all[i]);
+    });
+    return out;
+  };
+  return { rows, copies, fields };
+}
+// LIVE: a copy offering none of the six is not a live bubble (the row, or a
+// leftover rendering); it is neither a target nor counted among the
+// identical ones.
+function live(names, q) { return names.some(n => q.actions.indexOf(n) >= 0); }
+function liveCopies(els, q) {
+  return els.map(el => ({ el, names: actionNames(el) })).filter(c => live(c.names, q));
+}
+function scan(q) {
+  const { rows, copies, fields } = collect(q);
+  // The compose field spans the transcript: its centre splits sent from received.
+  let wide = null;
+  for (const f of fields) { const fr = frame(f); if (!wide || fr.w > wide.w) wide = fr; }
+  if (!wide) return { error: "no-conversation" };
+  const centre = wide.x + wide.w / 2;
+  const mine = fr => fr.x + fr.w / 2 > centre;
+  const res = { atBottom: false, frames: [], seen: rows.length, offered: [] };
+  let first = true;
+  for (let k = rows.length - 1; k >= 0; k--) {   // newest first: the common target is near the bottom
+    const row = rows[k];
+    const target = row.L.time === q.hhmm && matchesTarget(row.L.body, q);
+    const newest = first && row.L.time === q.newest.hhmm && bodyIs(row.L.body, q.newest.text);
+    if (!first && !target) continue;
+    const all = copies(row), alive = liveCopies(all, q);
+    if (first && alive.length) {
+      // At the bottom when the newest live bubble is the newest text message,
+      // or when the transcript has no page left below it.
+      first = false;
+      res.atBottom = alive[0].names.indexOf("scroll down by a page") < 0 ||
+        (newest && mine(frame(alive[0].el)) === q.newest.from_me);
+    }
+    if (!target) continue;
+    if (!alive.length) {
+      // Only the target's own dead copies say what Messages offers instead.
+      for (const el of all) { const n = actionNames(el); if (n.length > res.offered.length) res.offered = n; }
+      continue;
+    }
+    for (const c of alive) {
+      const fr = frame(c.el);
+      if (mine(fr) !== q.from_me) continue;
+      let g = res.frames.find(x => x.key === fr.key);
+      if (!g) { g = { key: fr.key, copies: [] }; res.frames.push(g); }
+      g.copies.push(c);
+    }
+    if (res.frames.length > q.ordinal) break;
+  }
+  return res;
+}
+function run() {
+  const input = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
+  const q = JSON.parse(String(ObjC.unwrap($.NSString.alloc.initWithDataEncoding(input, $.NSUTF8StringEncoding))));
+  if (q.mode === "page") {
+    // Live bubbles carry the transcript's page-scroll actions. No page below
+    // means already at the bottom.
+    const { rows, copies } = collect(q);
+    const down = q.direction === "down";
+    let c = null;
+    for (let n = 0; n < rows.length && !c; n++) c = liveCopies(copies(rows[down ? rows.length - 1 - n : n]), q)[0];
+    if (!c) return JSON.stringify({ ok: false, error: "no-bubbles" });
+    const i = c.names.indexOf(down ? "scroll down by a page" : "scroll up by a page");
+    if (i < 0) return JSON.stringify(down ? { ok: true, atBottom: true } : { ok: false, error: "no-page-action" });
+    try { c.el.actions()[i].perform(); return JSON.stringify({ ok: true }); }
+    catch (e) { return JSON.stringify({ ok: false, error: "page-failed" }); }
+  }
+  const r = scan(q);
+  if (r.error) return JSON.stringify({ ok: false, error: r.error });
+  const out = { ok: false, atBottom: r.atBottom, seen: r.seen };
+  const g = r.frames[q.ordinal];
+  if (!g) {
+    out.error = r.offered.length ? "not-offered" : "not-rendered";
+    if (r.offered.length) out.offered = r.offered;
+    return JSON.stringify(out);
+  }
+  out.frame = g.key;
+  // Identical bubbles below the target are counted from the bottom; with the
+  // bottom out of view one of them may be too, and the count would land on
+  // a neighbour.
+  if (q.ordinal > 0 && !r.atBottom) { out.error = "ambiguous"; return JSON.stringify(out); }
+  const c = g.copies[0];
+  const i = c.names.indexOf(q.action);
+  if (i < 0) { out.error = "not-offered"; out.offered = c.names; return JSON.stringify(out); }
+  // Elements are addressed by their place in the tree, and a scroll
+  // renumbers the rows: after one, the same path can name the neighbour
+  // (seen on 26.6). So a pass never scrolls and presses. It brings the
+  // bubble into view and says where it was; only a later pass that finds it
+  // at that same frame, with nothing moved in between, presses.
+  if (q.frame !== g.key) {
+    safe(() => c.el.actions.byName("AXScrollToVisible").perform());
+    out.error = "unsettled"; return JSON.stringify(out);
+  }
+  // Read it once more, just before the press. Which message and where come
+  // from one properties() call, a single Apple event: read apart, another
+  // message could slide into the spot between them (same frame, other
+  // label) or an identical twin into the row (same label, other frame).
+  // After it nothing but the press.
+  if (actionNames(c.el)[i] !== q.action) { out.error = "moved"; return JSON.stringify(out); }
+  const P = safe(() => c.el.properties(), null) || {};
+  const L = parseLabel(String(P.description || ""));
+  const at = P.position && P.size ? [P.position[0], P.position[1], P.size[0], P.size[1]].join(",") : "";
+  if (!L || L.time !== q.hhmm || !matchesTarget(L.body, q) || at !== g.key) {
+    out.error = "moved"; return JSON.stringify(out);
+  }
+  try { c.el.actions.at(i).perform(); out.ok = true; } catch (e) { out.error = "perform-failed"; out.detail = String(e).slice(0, 200); }
+  return JSON.stringify(out);
+}
+"""
+
+
+class NativeAX:
+    """Public Accessibility/CoreFoundation APIs, with no extra dependency.
+
+    System Events does not expose detached CharacterPalette popovers. Native
+    AX also avoids its per-attribute Apple-event latency. Every owned CF value
+    is released together after the bounded operation; borrowed children remain
+    alive while their containing arrays are retained.
+    """
+    def __init__(self, deadline, require_app: bool = True):
+        import ctypes as C
+        self.C, self.deadline, self.refs, self.keys = C, deadline, [], {}
+        P, L = C.c_void_p, C.c_long
+        self.cf = C.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        self.ax = C.CDLL("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
+        def bind(lib, name, result, args):
+            fn = getattr(lib, name)
+            fn.restype, fn.argtypes = result, args
+            return fn
+        self.string = bind(self.cf, "CFStringCreateWithCString", P, [P, C.c_char_p, C.c_uint])
+        self.strlen = bind(self.cf, "CFStringGetLength", L, [P])
+        self.getstring = bind(self.cf, "CFStringGetCString", C.c_bool, [P, C.c_char_p, L, C.c_uint])
+        self.count = bind(self.cf, "CFArrayGetCount", L, [P])
+        self.at = bind(self.cf, "CFArrayGetValueAtIndex", P, [P, L])
+        self.typeid = bind(self.cf, "CFGetTypeID", C.c_ulong, [P])
+        self.types = {name: bind(self.cf, "CF" + name + "GetTypeID", C.c_ulong, [])()
+                      for name in ("String", "Array", "Boolean", "Number", "Dictionary")}
+        self.boolean = bind(self.cf, "CFBooleanGetValue", C.c_bool, [P])
+        self.number = bind(self.cf, "CFNumberGetValue", C.c_bool, [P, C.c_int, P])
+        self.dictget = bind(self.cf, "CFDictionaryGetValue", P, [P, P])
+        self.release = bind(self.cf, "CFRelease", None, [P])
+        self.equal = bind(self.cf, "CFEqual", C.c_bool, [P, P])
+        self.copyattr = bind(self.ax, "AXUIElementCopyAttributeValue", C.c_int, [P, P, C.POINTER(P)])
+        self.copyactions = bind(self.ax, "AXUIElementCopyActionNames", C.c_int, [P, C.POINTER(P)])
+        self.setattr = bind(self.ax, "AXUIElementSetAttributeValue", C.c_int, [P, P, P])
+        self.perform = bind(self.ax, "AXUIElementPerformAction", C.c_int, [P, P])
+        self.hit = bind(self.ax, "AXUIElementCopyElementAtPosition", C.c_int,
+                        [P, C.c_float, C.c_float, C.POINTER(P)])
+        self.windows = bind(self.ax, "CGWindowListCopyWindowInfo", P, [C.c_uint, C.c_uint])
+        class Point(C.Structure):
+            _fields_ = [("x", C.c_double), ("y", C.c_double)]
+        self.Point = Point
+        self.axvalue = bind(self.ax, "AXValueGetValue", C.c_bool, [P, C.c_int, P])
+        self.event = bind(self.ax, "CGEventCreate", P, [P])
+        self.location = bind(self.ax, "CGEventGetLocation", Point, [P])
+        self.mouse_event = bind(self.ax, "CGEventCreateMouseEvent", P, [P, C.c_uint, Point, C.c_uint])
+        self.preflight_post = bind(self.ax, "CGPreflightPostEventAccess", C.c_bool, [])
+        self.post_event = bind(self.ax, "CGEventPost", None, [C.c_uint, P])
+        self.button_state = bind(self.ax, "CGEventSourceButtonState", C.c_bool, [C.c_int, C.c_uint])
+        self.flags_state = bind(self.ax, "CGEventSourceFlagsState", C.c_ulonglong, [C.c_int])
+        create = bind(self.ax, "AXUIElementCreateApplication", P, [C.c_int])
+        set_timeout = bind(self.ax, "AXUIElementSetMessagingTimeout", C.c_int, [P, C.c_float])
+        self.pid = None
+        self.app = None
+        self.system = None
+        if require_app:
+            pids = subprocess.check_output(
+                ["/usr/bin/pgrep", "-x", "-U", str(os.getuid()), "Messages"], timeout=2
+            ).splitlines()
+            if len(pids) != 1:
+                raise RuntimeError("Messages process is not unique")
+            self.pid = int(pids[0])
+            self.app = self.own(create(self.pid))
+            self.system = self.own(bind(self.ax, "AXUIElementCreateSystemWide", P, [])())
+            set_timeout(self.app, 0.5)
+
+    def check(self):
+        if time.monotonic() >= self.deadline:
+            raise TimeoutError("emoji selection deadline reached")
+
+    def own(self, value):
+        if value:
+            self.refs.append(value)
+        return value
+
+    def key(self, name):
+        if name not in self.keys:
+            self.keys[name] = self.own(self.string(None, name.encode(), 0x08000100))
+        return self.keys[name]
+
+    def decode(self, ref):
+        if not ref:
+            return None
+        kind = self.typeid(ref)
+        if kind == self.types["String"]:
+            n = max(256, min(self.strlen(ref) * 4 + 1, 1024 * 1024))
+            buf = self.C.create_string_buffer(n)
+            return buf.value.decode("utf-8", "replace") if self.getstring(ref, buf, len(buf), 0x08000100) else None
+        if kind == self.types["Array"]:
+            size = self.count(ref)
+            if size > 4096:
+                raise RuntimeError("Accessibility array exceeded its bound")
+            return [self.at(ref, i) for i in range(size)]
+        if kind == self.types["Boolean"]:
+            return bool(self.boolean(ref))
+        if kind == self.types["Number"]:
+            number = self.C.c_double()
+            return number.value if self.number(ref, 13, self.C.byref(number)) else None
+        return ref
+
+    def attr(self, el, name):
+        self.check()
+        out = self.C.c_void_p()
+        if not el or self.copyattr(el, self.key(name), self.C.byref(out)):
+            return None
+        return self.decode(self.own(out.value))
+
+    def children(self, el):
+        return self.attr(el, "AXChildren") or []
+
+    def walk(self, el, limit=1800):
+        queue, seen = [(el, None)], 0
+        while queue:
+            self.check()
+            if seen >= limit:
+                raise RuntimeError("Accessibility tree exceeded its bound")
+            item, parent = queue.pop(0)
+            seen += 1
+            yield item, parent
+            queue.extend((child, item) for child in self.children(item))
+
+    def actions(self, el):
+        self.check()
+        out = self.C.c_void_p()
+        if self.copyactions(el, self.C.byref(out)):
+            return []
+        return [self.decode(x) for x in self.decode(self.own(out.value)) or []]
+
+    def press(self, el):
+        self.check()
+        return self.perform(el, self.key("AXPress")) == 0
+
+    def frame(self, el):
+        point, size = self.Point(), self.Point()
+        p, s = self.attr(el, "AXPosition"), self.attr(el, "AXSize")
+        if not p or not s or not self.axvalue(p, 1, self.C.byref(point)) or not self.axvalue(s, 2, self.C.byref(size)):
+            return None
+        return point.x, point.y, size.x, size.y
+
+    def click_glyph(self, el, validate):
+        """One bounded click on an exact AX glyph, never a guessed grid cell.
+
+        CharacterPalette acknowledges AXPress on its AXUnknown glyph wrappers
+        without choosing them on macOS 27.2. Hit-test the current center back
+        to that same wrapper or its one static-text child; revalidate context,
+        identity and bounds immediately before the single down/up gesture.
+        """
+        self.check()
+        if not self.preflight_post():
+            return {"ok": False, "error": "event-access-denied"}
+        before = self.frame(el)
+        if not before or not all(abs(v) < 100000 for v in before) or not (4 <= before[2] <= 128 and 4 <= before[3] <= 128):
+            return {"ok": False, "error": "moved"}
+        point = self.Point(before[0] + before[2] / 2, before[1] + before[3] / 2)
+        hit = self.C.c_void_p()
+        if self.hit(self.system, point.x, point.y, self.C.byref(hit)):
+            return {"ok": False, "error": "moved"}
+        hit = self.own(hit.value)
+        children = self.children(el)
+        if not (self.equal(hit, el) or (len(children) == 1 and self.equal(hit, children[0]))):
+            return {"ok": False, "error": "moved"}
+        # Do not mix a synthetic click with a person's drag or held modifier.
+        if any(self.button_state(0, n) for n in range(5)) or self.flags_state(0) & 0x9e0000:
+            return {"ok": False, "error": "moved"}
+        original_event = self.own(self.event(None))
+        if not original_event:
+            return {"ok": False, "error": "moved"}
+        original = self.location(original_event)
+        down = self.own(self.mouse_event(None, 1, point, 0))
+        up = self.own(self.mouse_event(None, 2, point, 0))
+        if not down or not up or not validate() or self.frame(el) != before:
+            return {"ok": False, "error": "moved"}
+        hit_now = self.C.c_void_p()
+        if self.hit(self.system, point.x, point.y, self.C.byref(hit_now)):
+            return {"ok": False, "error": "moved"}
+        hit_now = self.own(hit_now.value)
+        if not (self.equal(hit_now, el) or (len(children) == 1 and self.equal(hit_now, children[0]))):
+            return {"ok": False, "error": "moved"}
+        self.check()
+        # No fallback or second click follows these events, even if no receipt
+        # arrives. A user moving immediately afterward retains their pointer.
+        try:
+            try:
+                self.post_event(0, down)
+            finally:
+                self.post_event(0, up)
+            current_event = self.own(self.event(None))
+            if current_event:
+                current = self.location(current_event)
+                if abs(current.x - point.x) < 1 and abs(current.y - point.y) < 1:
+                    restore = self.own(self.mouse_event(None, 5, original, 0))
+                    if restore:
+                        self.post_event(0, restore)
+        except Exception:
+            return {"ok": False, "error": "perform-failed"}
+        return {"ok": True}
+
+    def search(self, el, text):
+        self.check()
+        return self.setattr(el, self.key("AXValue"), self.key(text)) == 0
+
+    def foreground(self):
+        return self.attr(self.app, "AXFrontmost") is True
+
+    def origin(self, picker, container):
+        window = self.attr(self.app, "AXMainWindow")
+        parent = self.attr(container, "AXParent")
+        picker_parent = self.attr(picker, "AXParent")
+        if not window or not parent or not picker_parent or not self.equal(picker_parent, container):
+            return None
+        title = self.attr(window, "AXTitle")
+        return (window, title, parent) if isinstance(title, str) else None
+
+    def same_origin(self, origin, picker, container):
+        current = self.origin(picker, container)
+        return bool(origin and current and self.equal(origin[0], current[0])
+                    and origin[1] == current[1] and self.equal(origin[2], current[2]))
+
+    def pickers(self):
+        # The presentation container is a direct child of iOSContentGroup.
+        # Do not traverse conversation/history cells to find its sibling UI.
+        found = []
+        for window in self.attr(self.app, "AXWindows") or []:
+            for group in self.children(window):
+                if self.attr(group, "AXSubrole") != "iOSContentGroup":
+                    continue
+                for presentation in self.children(group):
+                    for el in self.children(presentation):
+                        if self.attr(el, "AXIdentifier") == "TapbackPickerCollectionView":
+                            found.append((el, presentation))
+        return found
+
+    def popovers(self):
+        """Discover, never click, a detached Messages-owned picker window.
+
+        The point is only an AX hit-test. It must resolve to a search field
+        whose parent is AXPopover. Subsequent selection uses exact identities.
+        Window bounds alone can never authorize any input or press.
+        """
+        found = []
+        self.check()
+        windows = self.decode(self.own(self.windows(16, 0))) or []
+        def field(obj, name):
+            return self.decode(self.dictget(obj, self.key(name)))
+        for window in windows:
+            self.check()
+            if field(window, "kCGWindowOwnerPID") != self.pid or not field(window, "kCGWindowIsOnscreen"):
+                continue
+            if (field(window, "kCGWindowAlpha") or 0) <= 0:
+                continue
+            bounds = self.dictget(window, self.key("kCGWindowBounds"))
+            if not bounds:
+                continue
+            x, y, width, height = [field(bounds, k) for k in ("X", "Y", "Width", "Height")]
+            if any(v is None for v in (x, y, width, height)) or not (300 <= width <= 420 and 350 <= height <= 560):
+                continue
+            out = self.C.c_void_p()
+            if self.hit(self.app, x + width / 2, y + 38, self.C.byref(out)):
+                continue
+            el = self.own(out.value)
+            if self.attr(el, "AXSubrole") != "AXSearchField":
+                continue
+            parent = self.attr(el, "AXParent")
+            if self.attr(parent, "AXRole") == "AXPopover" and not any(self.equal(parent, p) for p in found):
+                found.append(parent)
+        return found
+
+    def close(self):
+        for ref in reversed(self.refs):
+            self.release(ref)
+        self.refs.clear()
+
+
+def native_emoji_picker(q, ax=None, pause=time.sleep):
+    """One exact custom reaction in the picker already opened by picker_route.
+
+    Only identifiers/roles are traversed in the transcript. Message-label
+    reads are restricted to siblings in the verified picker presentation.
+    No CharacterPalette process search, global keyboard input, or grid index.
+    """
+    owned = ax is None
+    pressed = False
+    try:
+        if ax is None:
+            ax = NativeAX(time.monotonic() + 30)
+        matches = ax.pickers()
+        for _ in range(15):
+            matches = ax.pickers()
+            if matches:
+                break
+            pause(0.3)
+        if len(matches) != 1:
+            return {"ok": False, "error": "no-picker" if not matches else "ambiguous-emoji"}
+        # A press during the picker's opening transition is acknowledged and
+        # then ignored (27.2), for classic buttons and glyphs alike.
+        pause(0.8)
+        matches = ax.pickers()
+        if len(matches) != 1:
+            return {"ok": False, "error": "no-picker" if not matches else "ambiguous-emoji"}
+        picker, container = matches[0]
+        origin = ax.origin(picker, container)
+
+        def context():
+            if (not ax.foreground() or not ax.same_origin(origin, picker, container)
+                    or ax.attr(picker, "AXIdentifier") != "TapbackPickerCollectionView"):
+                return False
+            labels = []
+            has_attached_app = False
+            for sibling in ax.children(container):
+                if ax.attr(sibling, "AXRole") != "AXGroup" or ax.attr(sibling, "AXIdentifier") == "TapbackPickerCollectionView":
+                    continue
+                label = ax.attr(sibling, "AXDescription") or ""
+                if label.startswith("Message, "):
+                    text = norm(label[9:])
+                    if text.startswith("Reply…, "):
+                        text = text[8:]
+                    labels.append(text)
+                elif label == "Attached app":
+                    has_attached_app = True
+            if q.get("link") and has_attached_app and not labels:
+                return True
+            return bool(labels) and all(label == q["text"] or
+                (label.startswith(q["text"] + ", ") and REACTED.fullmatch(label[len(q["text"]) + 2:]))
+                for label in labels)
+
+        if not q.get("emoji"):
+            hits = [el for el, _ in ax.walk(picker) if ax.attr(el, "AXRole") == "AXButton"
+                    and ax.attr(el, "AXDescription") == q["action"] and ax.attr(el, "AXEnabled") is True]
+            if len(hits) != 1:
+                return {"ok": False, "error": "not-offered", "offered": []}
+            if not context():
+                return {"ok": False, "error": "picker-elsewhere"}
+            pressed = True
+            # A slow AX acknowledgement proves nothing either way: chat.db decides.
+            return {"ok": True} if ax.press(hits[0]) else {"ok": False, "error": "perform-failed"}
+
+        def exact(el):
+            if ax.attr(el, "AXRole") == "AXUnknown":
+                # CharacterPalette 27.2 exposes each glyph as AXUnknown with
+                # AXPress, an exact glyph description and one static-text
+                # child containing the same sequence. A named image/sticker
+                # or a search field cannot satisfy this identity contract.
+                children = ax.children(el)
+                return (ax.attr(el, "AXDescription") == q["emoji"] and len(children) == 1
+                        and ax.attr(children[0], "AXRole") == "AXStaticText"
+                        and ax.attr(children[0], "AXValue") == q["emoji"])
+            return ax.attr(el, "AXIdentifier") == q["emoji"] or ax.attr(el, "AXValue") == q["emoji"]
+
+        def enabled(el):
+            state = ax.attr(el, "AXEnabled")
+            if state is not None:
+                return state is True
+            # The system's AXUnknown glyph wrapper omits AXEnabled. Its
+            # exact static-text child supplies the enabled state instead.
+            children = ax.children(el)
+            return (ax.attr(el, "AXRole") == "AXUnknown" and len(children) == 1
+                    and ax.attr(children[0], "AXRole") == "AXStaticText"
+                    and ax.attr(children[0], "AXEnabled") is True)
+
+        def choose(root):
+            nonlocal pressed
+            hits = [el for el, _ in ax.walk(root) if ax.attr(el, "AXRole") in ("AXButton", "AXCell", "AXUnknown")
+                    and exact(el) and enabled(el) and "AXPress" in ax.actions(el)]
+            if len(hits) != 1:
+                return {"ok": False, "error": "ambiguous-emoji" if hits else "emoji-not-offered"}
+            if not context() or not exact(hits[0]) or not enabled(hits[0]):
+                return {"ok": False, "error": "moved"}
+            if ax.attr(hits[0], "AXRole") == "AXUnknown":
+                result = ax.click_glyph(hits[0], lambda: context() and exact(hits[0]) and enabled(hits[0]))
+                pressed = result.get("ok", False) or result.get("error") == "perform-failed"
+                return result
+            pressed = True
+            return {"ok": True} if ax.press(hits[0]) else {"ok": False, "error": "perform-failed"}
+
+        if not context():
+            return {"ok": False, "error": "picker-elsewhere"}
+        pause(0.2)
+        if not context():
+            return {"ok": False, "error": "moved"}
+        direct = choose(picker)
+        if direct.get("ok") or direct.get("error") != "emoji-not-offered" or q.get("remove"):
+            return direct
+        more = [el for el in ax.children(container) if ax.attr(el, "AXRole") == "AXButton"
+                and ax.attr(el, "AXDescription") == "Add custom emoji reaction"
+                and ax.attr(el, "AXEnabled") is True and "AXPress" in ax.actions(el)]
+        if len(more) != 1 or not context():
+            return {"ok": False, "error": "emoji-picker-unavailable"}
+        if not ax.press(more[0]):
+            return {"ok": False, "error": "emoji-picker-unavailable"}
+        popovers = []
+        for _ in range(8):
+            pause(0.2)
+            if not context():
+                return {"ok": False, "error": "moved"}
+            popovers = ax.popovers()
+            if popovers:
+                break
+        if len(popovers) != 1:
+            return {"ok": False, "error": "ambiguous-emoji" if popovers else "emoji-picker-unavailable"}
+        popover = popovers[0]
+        if not q.get("name"):
+            return choose(popover)
+        # Search before enumerating the catalogue; an unfiltered system
+        # picker may contain thousands of cells. The field is a direct child.
+        fields = [el for el in ax.children(popover) if ax.attr(el, "AXSubrole") == "AXSearchField"
+                  and ax.attr(el, "AXEnabled") is True]
+        if len(fields) != 1 or not context():
+            return {"ok": False, "error": "emoji-picker-unavailable"}
+        if not ax.search(fields[0], q["name"]):
+            return {"ok": False, "error": "emoji-picker-unavailable"}
+        pause(0.8)
+        return choose(popover)
+    except TimeoutError:
+        return {"ok": False, "error": "timeout" if pressed else "emoji-picker-unavailable"}
+    except Exception:
+        return {"ok": False, "error": "perform-failed" if pressed else "emoji-picker-unavailable"}
+    finally:
+        if owned and ax is not None:
+            ax.close()
+
+
+def jxa(request: dict) -> dict:
+    """Run the AX script with one request on stdin; its JSON answer, or an error."""
+    try:
+        r = subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", "-e", JXA],
+                           input=json.dumps(request, ensure_ascii=False).encode(),
+                           capture_output=True, timeout=JXA_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "timeout"}
+    if r.returncode != 0:
+        return {"ok": False, "error": "osascript", "detail": r.stderr.decode("utf-8", "replace").strip()[-200:]}
+    try:
+        answer = json.loads(r.stdout)
+    except ValueError:
+        return {"ok": False, "error": "osascript"}
+    return answer if isinstance(answer, dict) else {"ok": False, "error": "osascript"}
+
+
+def perform(target: dict, action: str, run=jxa, deadline=None) -> dict:
+    """Find the bubble and perform `action` on it once. Pages the transcript
+    down to the newest message if it is parked above it, then up while the
+    target is not rendered, and only from the newest message. A pass that
+    finds it brings it into view ("unsettled"); the press waits for a pass
+    that finds it where the last one did. Paging and settling are the only
+    things repeated, and they stop at `deadline` (time.monotonic())."""
+    request = {"text": target["text"], "link": target.get("link"), "from_me": target["from_me"], "hhmm": target["hhmm"],
+               "ordinal": target["ordinal"], "newest": target["newest"], "actions": ACTIONS + [action],
+               "action": action, "frame": "", "mode": "perform", "picture": bool(target.get("picture"))}
+    down = up = settles = empty_waits = 0
+    looked_again = bottom_seen = False
+    while True:
+        r = run(request)
+        late = deadline is not None and time.monotonic() >= deadline
+        if r.get("error") == "unsettled" and settles < MAX_SETTLES and not late:
+            settles += 1
+            request = {**request, "frame": r.get("frame", "")}
+            time.sleep(SETTLE_PAUSE)
+            continue
+        if r.get("error") != "not-rendered":
+            return r
+        if late:
+            return dict(r, detail=f"still not found after {RUN_LIMIT:.0f} s")
+        # A freshly opened conversation can expose 0 transcript rows while
+        # Messages finishes hydrating; wait and re-scan instead of immediately
+        # trying to page an empty transcript (which aborts with no-bubbles).
+        if r.get("seen") == 0 and empty_waits < 4:
+            empty_waits += 1
+            time.sleep(0.8)
+            continue
+        bottom_seen = bottom_seen or bool(r.get("atBottom"))
+        if not bottom_seen and down < MAX_PAGES_DOWN:
+            direction = "down"
+            down += 1
+        elif not looked_again:
+            looked_again = True   # a conversation just opened can still be drawing
+            time.sleep(0.8)
+            continue
+        elif bottom_seen and up < MAX_PAGES_UP:
+            # Paging up only from the newest message: the first match met on
+            # the way up is then the newest of its look-alikes.
+            direction = "up"
+            up += 1
+        else:
+            return r
+        paged = run({**request, "mode": "page", "direction": direction})
+        if not paged.get("ok"):
+            if paged.get("error") == "no-bubbles" and empty_waits < 4:
+                empty_waits += 1
+                if direction == "down":
+                    down -= 1
+                else:
+                    up -= 1
+                time.sleep(0.8)
+                continue
+            return {"ok": False, "error": "not-rendered", "detail": paged.get("error")}
+        if paged.get("atBottom"):
+            bottom_seen = True   # nothing below: look again rather than page
+            continue
+        time.sleep(0.6)
+
+
+# ------------------------------------------------------------------ consent
+
+# OSStatus answers of AEDeterminePermissionToAutomateTarget.
+AE_GRANTED, AE_DENIED, AE_WOULD_ASK, AE_NOT_RUNNING = 0, -1743, -1744, -600
+# Apple's call has no timeout of its own. Over ssh on macOS 27.2 it NEVER
+# returns for a target addressed by bundle id, the LaunchServices lookup that
+# ssh sessions on 27.2 no longer get (measured 2026-11-11 on the gateway:
+# blocked past 15 s by bundle id, answered 0 in 0.04 s by PID). Every tapback
+# then hung inside the Messages UI lock, before Messages was touched, until the
+# caller gave up. Addressed by PID and bounded, an answer that does not come
+# is "cannot confirm", which refuses, exactly like any other unknown answer.
+AE_PROBE_SECONDS = 5.0
+
+
+def _bounded(fn, seconds: float):
+    """fn() on a daemon thread; None if it has not answered within `seconds`
+    or raised. The thread is left behind: the run refuses and exits."""
+    box = []
+    worker = threading.Thread(target=lambda: box.append(fn()), daemon=True)
+    worker.start()
+    worker.join(seconds)
+    return box[0] if box else None
+
+
+def _pid_of(name: str):
+    """PID of the running process with exactly this name, or None (pgrep: no
+    LaunchServices, which ssh sessions on 27.2 cannot use)."""
+    try:
+        out = subprocess.run(
+            ["/usr/bin/pgrep", "-x", "-U", str(os.getuid()), name],
+            capture_output=True, text=True, timeout=2,
+        ).stdout.split()
+        return int(out[0]) if out else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _ask_until_ready(pid_of, ask, seconds: float, tries: int = 20, pause: float = 0.25, sleep=time.sleep):
+    """Ask once there is a pid, again while macOS answers -600. A process that
+    has just been launched has a pid at once but answers -600 until it has
+    checked in (measured 2026-11-11 after a reboot: one call, one -600, a
+    refusal). A call that does not answer in `seconds` ends it: None."""
+    status = AE_NOT_RUNNING
+    for _ in range(tries):   # launching takes about a second
+        pid = pid_of()
+        if pid:
+            status = _bounded(lambda: ask(pid), seconds)
+            if status != AE_NOT_RUNNING:
+                return status
+        sleep(pause)
+    return status
+
+
+def ae_permission(bundle: str = "com.apple.systemevents", process: str = "System Events",
+                  pid_of=_pid_of, seconds: float = AE_PROBE_SECONDS):
+    """Ask macOS whether this process may send Apple events to `bundle`,
+    with askUserIfNeeded=false: it answers and NEVER prompts. Needed on
+    macOS 27, which no longer keeps a per-user TCC.db where
+    system_events_consent reads one (measured 27.0.1: the folder is gone,
+    and the Automation grant is in neither TCC.db an ssh session can read,
+    while imsg-read's System Events calls succeed). The target must be
+    running or the answer is -600, so System Events is launched first,
+    hidden, through LaunchServices -- a launch is not an Apple event and
+    needs no consent; it is then addressed by PID (see AE_PROBE_SECONDS).
+    None when the call cannot be made at all or does not answer in time."""
+    try:
+        import ctypes
+        import struct
+
+        cs = ctypes.CDLL("/System/Library/Frameworks/CoreServices.framework/CoreServices")
+
+        class AEDesc(ctypes.Structure):
+            _fields_ = [("descriptorType", ctypes.c_uint32), ("dataHandle", ctypes.c_void_p)]
+
+        def four(code: str) -> int:
+            return struct.unpack(">I", code.encode())[0]
+
+        cs.AECreateDesc.argtypes = [ctypes.c_uint32, ctypes.c_void_p, ctypes.c_long, ctypes.POINTER(AEDesc)]
+        cs.AECreateDesc.restype = ctypes.c_int16
+        cs.AEDeterminePermissionToAutomateTarget.argtypes = [
+            ctypes.POINTER(AEDesc), ctypes.c_uint32, ctypes.c_uint32, ctypes.c_bool]
+        cs.AEDeterminePermissionToAutomateTarget.restype = ctypes.c_int32
+        cs.AEDisposeDesc.argtypes = [ctypes.POINTER(AEDesc)]
+
+        subprocess.run(["open", "-g", "-j", "-b", bundle], capture_output=True, timeout=10)
+
+        def ask(pid):
+            target = ctypes.c_int32(pid)
+            desc = AEDesc()
+            if cs.AECreateDesc(four("kpid"), ctypes.byref(target), ctypes.sizeof(target), ctypes.byref(desc)) != 0:
+                return None
+            try:
+                return cs.AEDeterminePermissionToAutomateTarget(
+                    ctypes.byref(desc), four("****"), four("****"), False)
+            finally:
+                cs.AEDisposeDesc(ctypes.byref(desc))
+
+        return _ask_until_ready(lambda: pid_of(process), ask, seconds)
+    except Exception:
+        return None
+
+
+def system_events_consent(path: str = USER_TCC, probe=ae_permission) -> str:
+    """"" when this run cannot raise a consent prompt nobody will answer,
+    else why not. Over ssh, the first System Events call from
+    sshd-keygen-wrapper is an Automation prompt on the Mac's screen, while
+    the person who asked sits at the Linux box. Unanswered, it is recorded as
+    a denial that Settings may refuse to undo (#36). So over ssh this tool
+    acts only once TCC.db records the grant (blip-check --markread asks for
+    it: over ssh, so the grant is sshd's, not Terminal's, with someone at the
+    Mac to click). The same client's Full Disk Access makes the user TCC.db
+    readable; if it cannot be read, or reads differently, the answer is no.
+    Run at the Mac itself there is someone to click, and nothing is checked."""
+    if not os.environ.get("SSH_CONNECTION"):
+        return ""
+    if not os.path.exists(path):   # macOS 27: no per-user TCC.db; ask macOS instead
+        status = probe()
+        if status == AE_GRANTED:
+            return ""
+        if status == AE_WOULD_ASK:
+            return ("System Events has not been allowed for ssh on this Mac yet, and its prompt would go "
+                    "unanswered; run blip-check --markread over ssh while someone at the Mac clicks Allow")
+        if status == AE_DENIED:
+            return ("Automation for System Events is denied for sshd-keygen-wrapper; on the Mac run "
+                    "`tccutil reset AppleEvents`, then run blip-check --markread over ssh while someone at the "
+                    "Mac clicks Allow")
+        return (f"cannot confirm the Automation grant for System Events (no TCC.db, and macOS answered "
+                f"{status}), so nothing was done; run blip-check --markread over ssh while someone at the "
+                "Mac clicks Allow")
+    try:
+        with contextlib.closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2)) as con:
+            row = con.execute(
+                """SELECT auth_value FROM access WHERE service = 'kTCCServiceAppleEvents'
+                     AND client = ? AND indirect_object_identifier = 'com.apple.systemevents'""",
+                (SSH_CLIENT,)).fetchone()
+    except sqlite3.Error:
+        return ("cannot confirm the Automation grant for System Events (TCC.db unreadable), so nothing was "
+                "done; run blip-check --markread over ssh while someone at the Mac clicks Allow")
+    if row is None:
+        return ("System Events has not been allowed for ssh on this Mac yet, and its prompt would go "
+                "unanswered; run blip-check --markread over ssh while someone at the Mac clicks Allow")
+    if row[0] != 2:
+        return ("Automation for System Events is denied for sshd-keygen-wrapper; on the Mac run "
+                "`tccutil reset AppleEvents`, then run blip-check --markread over ssh while someone at the "
+                "Mac clicks Allow")
+    return ""
+
+
+# --------------------------------------------------------------------- run
+
+def react(con, target: dict, kind: int, remove: bool, self_handles: list, ui, run=jxa, emoji="", name="") -> dict:
+    """Steps 3-4: one press, then chat.db (see the module docstring). `ui` is the
+    imsg-read module (lock, selection, focus); tests pass a stand-in."""
+    action = emoji if emoji else TAPBACKS_BY_KIND[kind]
+    rows = my_rows(con, target["guids"], self_handles)
+    expected = emoji_plan(rows, emoji, remove) if emoji else plan(current_kind(rows), kind, remove)
+    if expected is None:
+        return {"ok": True, "result": "unchanged"}
+    if run is jxa and macos_major() >= 27:
+        version = tuple(int(x) for x in platform.mac_ver()[0].split(".")[:2])
+        if version < (27, 2):
+            raise Stop("unsupported-version", EX_UNSUPPORTED, "picker reactions require macOS 27.2 or newer; nothing was sent")
+        if emoji:
+            ax = NativeAX(time.monotonic() + RUN_LIMIT, require_app=False)
+            try:
+                if not ax.preflight_post():
+                    raise Stop("event-access-denied", EX_NOPERM, "event-posting permission is missing for the bridge process; nothing was sent")
+            finally:
+                ax.close()
+    why = system_events_consent()   # before ensure_messages: it is already a System Events call
+    if why:
+        raise Stop("consent", EX_NOPERM, why)
+    why = ui.ensure_messages()
+    if why:
+        raise Stop("unavailable", EX_UNAVAILABLE, why)
+    why = ui.accessibility()
+    if why:
+        raise Stop("accessibility", EX_NOPERM, why)
+    started = time.monotonic()
+    deadline = started + RUN_LIMIT
+    prev = ui.frontmost()
+    try:
+        why = ui.select_chat(target["chat"])
+        if why:
+            raise Stop("unavailable", EX_UNAVAILABLE, why)
+        since = apple_now()
+        # macOS 27 bubbles carry no tapbacks, only the way to their picker.
+        r = (picker_route(target, action, run, emoji=emoji, name=name, remove=remove, deadline=deadline) if macos_major() >= 27
+             else perform(target, action, run=run, deadline=deadline))
+        if macos_major() >= 27 and r.get("error") == "not-offered" and PICKER_SIGN in r.get("offered", []):
+            r = picker_route(target, action, run, emoji=emoji, name=name, remove=remove, deadline=deadline)
+        if not r.get("ok") and r.get("error") not in MAYBE_PERFORMED:
+            if macos_major() >= 27 and run is jxa and r.get("error") not in NOT_OPENED:
+                close_picker()
+            raise failure(r, action)   # nothing was pressed
+        row = answer(con, target, self_handles, since)
+        if row is None:
+            if macos_major() >= 27 and run is jxa:
+                close_picker()
+            if not r.get("ok"):
+                raise failure(r, action)
+            raise Stop("no-row", EX_TEMPFAIL, f"'{action}' was performed but no tapback row reached chat.db")
+        if row["type"] != expected:
+            raise Stop("unexpected", EX_TEMPFAIL, f"chat.db shows tapback type {row['type']}, not {expected}",
+                       type=row["type"])
+        if emoji and row.get("emoji") != emoji:
+            raise Stop("unexpected-emoji", EX_TEMPFAIL,
+                       "chat.db did not confirm the exact requested emoji; check the reaction in Messages")
+    finally:
+        ui.restore_front(prev)
+    return {"ok": True, "result": "removed" if expected >= 3000 else "added", "type": expected,
+            "seconds": round(time.monotonic() - started, 1)}
+
+
+def macos_major() -> int:
+    try:
+        return int(platform.mac_ver()[0].split(".")[0])
+    except (ValueError, IndexError):
+        return 0
+
+
+def picker_route(target: dict, action: str, run, emoji="", name="", remove=False, deadline=None) -> dict:
+    """macOS 27: open the picker from the target bubble, then choose in it. The
+    bubble search finds, settles and re-reads the bubble before that one press."""
+    if run is jxa:
+        version = tuple(int(x) for x in platform.mac_ver()[0].split(".")[:2])
+        if version < (27, 2):
+            return {"ok": False, "error": "not-offered", "offered": []}
+        clear_stale_picker()
+    opened = perform(target, PICKER_SIGN, run=run, deadline=deadline)
+    if not opened.get("ok"):
+        # Nothing was chosen, even if the press landed: only the picker sends.
+        return {"ok": False, "error": "no-picker"} if opened.get("error") in MAYBE_PERFORMED else opened
+    request = {"mode": "picker", "text": target["text"], "link": target.get("link"), "action": action}
+    if emoji:
+        request.update(emoji=emoji, name=name, remove=remove)
+    if run is jxa:
+        return native_emoji_picker(request)
+    return run(request)
+
+
+def close_picker() -> None:
+    """Escape out of a picker a run left open. Left there it blocks the next run,
+    and the JXA scan's entireContents would then walk the whole emoji catalogue,
+    pinning Messages' main thread for minutes (27.2). Only ever to Messages."""
+    script = 'tell application "System Events"\nif frontmost of process "Messages" then\nkey code 53\ndelay 0.2\nkey code 53\nend if\nend tell'
+    try:
+        subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True, timeout=10)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def clear_stale_picker() -> None:
+    """Before any scan: the native check never enumerates the catalogue. Each
+    Escape closes one layer, the catalogue first and then the picker under it."""
+    for _ in range(3):
+        ax = None
+        try:
+            ax = NativeAX(time.monotonic() + 5)
+            stale = bool(ax.pickers() or ax.popovers())
+        except Exception:
+            stale = False
+        finally:
+            if ax is not None:
+                ax.close()
+        if not stale:
+            return
+        close_picker()
+        time.sleep(0.5)
+
+
+def failure(r: dict, action: str) -> Stop:
+    error = r.get("error") or "failed"
+    if error == "event-access-denied":
+        return Stop(error, EX_NOPERM, "event-posting permission is missing for the bridge process; nothing was sent")
+    if error in {"emoji-not-offered", "emoji-picker-unavailable", "ambiguous-emoji"}:
+        return Stop(error, EX_NOT_OFFERED,
+                    "Messages did not expose that exact emoji as an accessible reaction; nothing was sent. "
+                    "Try a recently used emoji or a classic Tapback")
+    if error == "picker-elsewhere":
+        return Stop(error, EX_TEMPFAIL, "the tapback picker opened on another message; nothing was done")
+    if error == "no-picker":
+        return Stop(error, EX_UNAVAILABLE, "Messages did not open its tapback picker; nothing was done")
+    if error == "not-offered":
+        return Stop("not-offered", EX_NOT_OFFERED,
+                    f"the bubble does not offer '{action}' (Messages may have renamed it); nothing was done",
+                    action=action, offered=r.get("offered", [])[:20])
+    if error == "no-conversation":
+        return Stop("unavailable", EX_UNAVAILABLE, "Messages shows no conversation")
+    return Stop(error, EX_TEMPFAIL, f"{error}{': ' + r['detail'] if r.get('detail') else ''}")
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(prog="imsg-react", add_help=True,
+                                description="Add or remove one tapback. Dry run unless --yes.")
+    p.add_argument("tapback", nargs="?", choices=sorted(TAPBACKS))
+    p.add_argument("--guid", required=True, help="the message's GUID (message.guid)")
+    p.add_argument("--emoji-stdin", action="store_true", help="read an exact emoji and optional search name as JSON on stdin")
+    p.add_argument("--remove", action="store_true", help="remove this tapback instead of adding it")
+    p.add_argument("--yes", action="store_true", help="act; without it nothing on the Mac changes")
+    try:
+        a = p.parse_args(argv)
+    except SystemExit as e:
+        return EX_USAGE if e.code else 0
+    if not re.fullmatch(r"[A-Za-z0-9:/_-]{1,128}", a.guid):
+        return emit(Stop("usage", EX_USAGE, "that is not a message GUID"))
+    if bool(a.tapback) == bool(a.emoji_stdin):
+        return emit(Stop("usage", EX_USAGE, "choose one classic tapback or --emoji-stdin"))
+    try:
+        custom = read_emoji(sys.stdin) if a.emoji_stdin else {"emoji": "", "name": ""}
+        imsg = sibling("imsg")
+        try:
+            self_handles = sibling("imsg-send").detect_self_handles()
+        except Exception:
+            self_handles = []
+        con = sqlite3.connect(f"file:{imsg.DB_PATH}?mode=ro", uri=True, timeout=5)
+        con.row_factory = sqlite3.Row
+        with contextlib.closing(con):
+            action, kind = (custom["emoji"], 6) if a.emoji_stdin else TAPBACKS[a.tapback]
+            if not a.yes:
+                target = resolve(con, imsg, a.guid, self_handles)
+                rows = my_rows(con, target["guids"], self_handles)
+                expected = emoji_plan(rows, custom["emoji"], a.remove) if a.emoji_stdin else plan(current_kind(rows), kind, a.remove)
+                would = "unchanged" if expected is None else ("remove" if expected >= 3000 else "add")
+                return emit({"ok": True, "result": "dry-run", "would": would, "action": action})
+            ui = sibling("imsg-read")
+            with ui.messages_ui_lock():
+                # Re-resolve inside the lock so messages arriving while waiting
+                # never shift the bubble's ordinal.
+                target = resolve(con, imsg, a.guid, self_handles)
+                return emit(react(con, target, kind, a.remove, self_handles, ui, **custom))
+    except Stop as stop:
+        return emit(stop)
+    except TimeoutError as exc:   # the Messages lock; before OSError, which it is
+        return emit(Stop("busy", EX_TEMPFAIL, str(exc)))
+    except (sqlite3.Error, OSError) as exc:
+        return emit(Stop("unavailable", EX_UNAVAILABLE, str(exc)))
+    except Exception as exc:   # never exit 1 by accident: that is "not-offered"
+        return emit(Stop("error", EX_SOFTWARE, f"{type(exc).__name__}: {exc}"))
+
+
+REACT_LOG = os.path.expanduser("~/.blip/react.log")
+
+
+def log_outcome(code: str, exit_code: int, seconds=None) -> None:
+    """One line per run beside the tools: when, the outcome code, the exit
+    status. Never a GUID or message text. Kept under 64 KB."""
+    try:
+        if os.path.exists(REACT_LOG) and os.path.getsize(REACT_LOG) > 65536:
+            os.replace(REACT_LOG, REACT_LOG + ".1")
+        line = f"{dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')} {code} exit={exit_code}"
+        if seconds is not None:
+            line += f" {seconds}s"
+        with open(REACT_LOG, "a") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def emit(result) -> int:
+    if isinstance(result, Stop):
+        log_outcome(str(result.result.get("code", "?")), result.exit_code)
+        if result.why:
+            sys.stderr.write(f"imsg-react: {result.why}\n")
+        print(json.dumps(result.result, ensure_ascii=False))
+        return result.exit_code
+    log_outcome(str(result.get("result", "ok")), 0, result.get("seconds"))
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -9,7 +9,8 @@ public enum LinkState { Unconfigured, Connecting, Online, Offline }
 public sealed record SessionStatus(LinkState State, string Detail = "", bool Push = false);
 
 /// <summary>A message that arrived while the app was running, worth a toast.</summary>
-public sealed record InboundNotice(string ConversationId, string Title, string Sender, string Text, long MessageId, bool IsGroup);
+public sealed record InboundNotice(string ConversationId, string Title, string Sender, string Text, long MessageId, bool IsGroup,
+    DateTime? SentUtc = null);
 
 /// <summary>
 /// Keeps the picture of the Mac's inbox current: connects, holds the push channel,
@@ -219,7 +220,8 @@ public sealed class BlipSession : IAsyncDisposable
             }
             var text = TextUtil.OneLine(m.Text);
             if (text.Length == 0) text = "Attachment";
-            notices.Add(new InboundNotice(conv.Id, conv.Title, sender, text, m.Id, conv.IsGroup));
+            notices.Add(new InboundNotice(conv.Id, conv.Title, sender, text, m.Id, conv.IsGroup,
+                TextUtil.ParseTs(m.Ts)?.ToUniversalTime()));
         }
         _watermark = Math.Max(_watermark, newest);
         if (notices.Count > 0) NewInbound?.Invoke(notices);
@@ -303,6 +305,21 @@ public sealed class BlipSession : IAsyncDisposable
         RequestRefresh();
     }
 
+    /// <summary>
+    /// Hide a conversation on this machine only, or bring it back. Nothing is told to the Mac.
+    /// A hidden conversation returns by itself with its next message, in either direction.
+    /// </summary>
+    public void SetHidden(Conversation c, bool hidden)
+    {
+        Publish(() =>
+        {
+            // The stamp the user was looking at: a message that slipped in since keeps it in view.
+            if (hidden) _state.Hidden[c.Id] = c.LastTs;
+            else _state.Hidden.Remove(c.Id);
+        });
+        _stateStore.Save(_state);
+    }
+
     /// <summary>Pin or unpin on the Mac. The sidebar moves at once and moves back if the Mac refuses.</summary>
     public Task SetPinnedAsync(Conversation c, bool pinned) => ActAsync(c,
         wish => wish with { Pinned = pinned },
@@ -351,7 +368,11 @@ public sealed class BlipSession : IAsyncDisposable
     /// <summary>The sidebar as it stands, from what the Mac last said plus what is local. Call under the gate.</summary>
     private List<Conversation> Rebuild()
     {
-        var list = ConversationBuilder.Build(_chats, _groups, _readState, _state.ReadMarks, _names, _state.LocalUnread, _overrides);
+        var list = ConversationBuilder.Build(_chats, _groups, _readState, _state.ReadMarks, _names, _state.LocalUnread, _overrides, _state.Hidden);
+        // A conversation that came back stays back, even if the message that brought it is later unsent.
+        var returned = list.Where(c => !c.Hidden && _state.Hidden.ContainsKey(c.Id)).Select(c => c.Id).ToList();
+        foreach (var id in returned) _state.Hidden.Remove(id);
+        if (returned.Count > 0) _stateStore.Save(_state);
         Conversations = list;
         return list;
     }
@@ -367,7 +388,7 @@ public sealed class BlipSession : IAsyncDisposable
         ConversationsChanged?.Invoke(list);
     }
 
-    public int TotalUnread => Conversations.Count(c => c.Unread > 0 && !c.Muted);
+    public int TotalUnread => Conversations.Count(c => c.Unread > 0 && !c.Muted && !c.Hidden);
 
     public async ValueTask DisposeAsync()
     {

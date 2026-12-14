@@ -1,0 +1,3340 @@
+#!/usr/bin/env python3
+"""
+imsg: read-only iMessage / SMS query tool
+
+Reads ~/Library/Messages/chat.db using sqlite3 in read-only mode and decodes
+the typedstream-encoded `attributedBody` BLOB used by macOS Ventura+ for
+message text.
+
+Subcommands:
+  recent [N], last N messages across all chats (default 20)
+  from <handle> [N], messages exchanged with one handle (phone/email)
+                                  matches by substring against handle.id
+  search <text> [N], full-text-ish LIKE search across messages
+  thread <handle> [N], same as `from`, oldest→newest
+  contacts, list known handles with message counts
+  chats, list chats (group + 1:1) with last activity and pin metadata
+  groups [N], group chats with the AppleScript GUID needed to send to them
+
+All output is `ts | who | text` (or JSON with --json).
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import functools
+import hashlib
+import html
+import io
+import json
+import math
+import os
+import plistlib
+import re
+import sqlite3
+import struct
+import subprocess
+import sys
+import unicodedata
+from glob import glob
+from xml.parsers.expat import ExpatError
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from read_state import read_state
+from calling_codes import REGION_TO_CALLING_CODE, split_calling_code  # noqa: E402  (sibling module)
+
+DB_PATH = os.path.expanduser("~/Library/Messages/chat.db")
+PINNING_PLIST_PATHS = (
+    os.path.expanduser("~/Library/Preferences/com.apple.messages.pinning.plist"),
+    os.path.expanduser(
+        "~/Library/Containers/com.apple.MobileSMS/Data/Library/Preferences/"
+        "com.apple.messages.pinning.plist"
+    ),
+)
+# Hide Alerts on macOS 27 (dnd_ids). One file: there is no container copy.
+DND_LIST_PATHS = (
+    os.path.expanduser("~/Library/Preferences/com.apple.MobileSMS.CKDNDList.plist"),
+)
+# Apple Blocked Contacts (iCloud-synced across iPhone/iPad/Mac by cmfsyncagent).
+# Conversations with blocked 1:1 senders stay in chat.db; hide them by default
+# (IMSG_INCLUDE_BLOCKED=1 or --include-blocked restores them).
+CMF_BLOCKLIST_PATHS = (
+    os.path.expanduser("~/Library/Preferences/com.apple.cmfsyncagent.plist"),
+)
+_CMF_BLOCK_CACHE: dict[tuple, set[str]] = {}
+APPLE_EPOCH = 978307200  # 2001-01-01 UTC
+# chat.db leaves mime_type EMPTY on some rows and only the UTI says what the
+# file is: every iPhone voice message ("Audio Message.caf") is uti
+# com.apple.coreaudio-format with no MIME, so Blip saved it as .bin and never
+# opened it (2026-09-26). This SQL fills the gap from the UTI, Apple's own
+# field, never from the sender's filename.
+ATTACHMENT_MIME_SQL = """COALESCE(NULLIF(a.mime_type, ''), CASE a.uti
+    WHEN 'com.apple.coreaudio-format' THEN 'audio/x-caf'
+    WHEN 'public.mpeg-4-audio' THEN 'audio/mp4'
+    WHEN 'com.apple.m4a-audio' THEN 'audio/x-m4a'
+    WHEN 'public.mp3' THEN 'audio/mpeg'
+    WHEN 'org.3gpp.adaptive-multi-rate-audio' THEN 'audio/amr'
+    WHEN 'public.jpeg' THEN 'image/jpeg'
+    WHEN 'public.png' THEN 'image/png'
+    WHEN 'public.webp' THEN 'image/webp'
+    WHEN 'org.webmproject.webp' THEN 'image/webp'
+    WHEN 'com.compuserve.gif' THEN 'image/gif'
+    WHEN 'public.heic' THEN 'image/heic'
+    WHEN 'public.heif' THEN 'image/heif'
+    WHEN 'public.heics' THEN 'image/heic-sequence'
+    WHEN 'public.heifs' THEN 'image/heif-sequence'
+    WHEN 'com.apple.quicktime-movie' THEN 'video/quicktime'
+    WHEN 'public.mpeg-4' THEN 'video/mp4'
+    END)"""
+
+
+def _pragma_name(row):
+    """Column name from a PRAGMA table_info row, or None if this is not one.
+
+    A sqlite3.Row accepts an integer index; a plain tuple does too. A dict,
+    which is what some tests make execute() return, does not."""
+    if isinstance(row, dict):
+        name = row.get("name")
+        return name if isinstance(name, str) else None
+    try:
+        name = row["name"]
+    except Exception:
+        try:
+            name = row[1]
+        except Exception:
+            return None
+    return name if isinstance(name, str) else None
+
+
+def attachment_mime_sql(con) -> str:
+    """MIME expression for an attachment row.
+
+    Older chat.db schemas, and the unit-test fixtures, have mime_type and no
+    uti column. Referencing a.uti there aborts the whole chat list. A caller
+    that stubs execute() without a real table keeps the UTI expression; the
+    query itself is not run."""
+    try:
+        rows = list(con.execute("PRAGMA table_info(attachment)"))
+    except Exception:
+        return ATTACHMENT_MIME_SQL
+    names = [_pragma_name(r) for r in rows]
+    if not names or any(name is None for name in names):
+        return ATTACHMENT_MIME_SQL
+    return ATTACHMENT_MIME_SQL if "uti" in names else "a.mime_type"
+
+
+CONTACT_HELPER = os.path.expanduser("~/.blip/bin/contact-delete")
+
+# ---------- Contacts name resolution (built-in, no external deps) ----------
+
+_AB_GLOB = os.path.expanduser(
+    "~/Library/Application Support/AddressBook/Sources/*/AddressBook-v22.abcddb"
+)
+
+_ACCOUNTS_DB = os.path.expanduser("~/Library/Accounts/Accounts4.sqlite")
+
+
+def _archived_bool(blob) -> bool:
+    """True when an NSKeyedArchiver plist archives the single value YES."""
+    try:
+        p = plistlib.loads(blob)
+        root = p["$top"]["root"]
+        v = p["$objects"][root.data] if isinstance(root, plistlib.UID) else root
+        return v is True
+    except Exception:
+        return False
+
+
+def _child_delegate_sources() -> set[str]:
+    """Identifiers of Contacts stores that mirror a Family Sharing child's
+    address book (Screen Time -> Manage Contacts). Each child gets its own
+    CardDAV store under AddressBook/Sources/<id>/, and the Accounts database
+    flags that account with isChildDelegate = YES. Contacts.app keeps them out
+    of All Contacts; the bridge must too, or a child's "Mom" card outvotes your
+    own spelling of the same number (two sons, two "Mom"s, one "Monica").
+    Any failure -> empty set, i.e. the old read-every-source behavior."""
+    out: set[str] = set()
+    try:
+        con = sqlite3.connect(f"file:{_ACCOUNTS_DB}?mode=ro", uri=True)
+        rows = con.execute(
+            "SELECT a.ZIDENTIFIER, p.ZVALUE FROM ZACCOUNTPROPERTY p "
+            "JOIN ZACCOUNT a ON a.Z_PK = p.ZOWNER WHERE p.ZKEY = 'isChildDelegate'"
+        ).fetchall()
+        con.close()
+    except sqlite3.DatabaseError:
+        return out
+    for ident, blob in rows:
+        if ident and _archived_bool(blob):
+            out.add(str(ident))
+    return out
+
+
+# Contacts sources are NOT equal, and counting them is how a name goes wrong.
+# A synced directory — a work Exchange account, a Google export, a company
+# address book — can hold thousands of rows and outvote the one card the owner
+# typed themselves. Rank the sources instead of tallying them:
+#   0  the local store, "On My Mac": no backing account. The owner typed it.
+#   1  the owner's own iCloud (a CardDAV account owned by Apple ID settings).
+#   2  every other synced source.
+# Lowest rank that offers a name wins. WITHIN a rank the LARGEST source wins
+# outright (ZABCDRECORD count, path as the tie-break); sources never sum, or
+# several small stale/shared stores outvote the primary account
+# (claude-on-mac #4/#5). An unreadable Accounts database puts every source in
+# one rank, so size alone decides.
+_RANK_LOCAL, _RANK_ICLOUD, _RANK_SYNCED = 0, 1, 2
+
+
+def _source_ranks() -> dict:
+    """Source identifier -> rank. Empty when Accounts cannot be read."""
+    out: dict = {}
+    try:
+        con = sqlite3.connect(f"file:{_ACCOUNTS_DB}?mode=ro", uri=True)
+        rows = con.execute(
+            "SELECT a.ZIDENTIFIER, COALESCE(t.ZIDENTIFIER, ''), "
+            "       COALESCE(a.ZOWNINGBUNDLEID, ''), COALESCE(a.ZACCOUNTDESCRIPTION, '') "
+            "FROM ZACCOUNT a LEFT JOIN ZACCOUNTTYPE t ON t.Z_PK = a.ZACCOUNTTYPE"
+        ).fetchall()
+        con.close()
+    except sqlite3.DatabaseError:
+        return out
+    for ident, kind, bundle, desc in rows:
+        if not ident:
+            continue
+        apple = "AppleIDSettings" in (bundle or "") or (desc or "").strip().lower() == "icloud"
+        out[str(ident)] = _RANK_ICLOUD if apple else _RANK_SYNCED
+    return out
+
+
+def _record_count(path: str) -> int:
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            return int(con.execute("SELECT COUNT(*) FROM ZABCDRECORD").fetchone()[0] or 0)
+        finally:
+            con.close()
+    except sqlite3.DatabaseError:
+        return 0
+
+
+def _rank_of(path: str, ranks: dict) -> int:
+    """A source directory with no account behind it is the local store."""
+    return ranks.get(os.path.basename(os.path.dirname(path)), _RANK_LOCAL)
+
+
+def _ab_sources() -> list[str]:
+    """Every AddressBook source db that belongs to the user, minus the
+    child-delegate mirrors, NEAREST SOURCE FIRST. The Sources/<id>/ folder name
+    IS the account id.
+
+    Order matters beyond names: cmd_avatar takes the first source that has a
+    photo, so glob order let a synced directory's stock headshot beat the one
+    the owner set. Ranked, the owner's own book answers first for both.
+    """
+    skip = _child_delegate_sources()
+    ranks = _source_ranks()
+    paths = [
+        p for p in sorted(glob(_AB_GLOB))
+        if os.path.basename(os.path.dirname(p)) not in skip
+    ]
+    return sorted(paths, key=lambda p: (_rank_of(p, ranks), -_record_count(p), p))
+
+
+def _digits(s: str) -> str:
+    return re.sub(r"\D", "", s or "")
+
+
+def _normalize_phone(s: str) -> str:
+    digits = _digits(s)
+    return digits[-10:] if len(digits) >= 10 else digits
+
+
+# ---- Phone numbers the way Contacts compares them ------------------------
+#
+# The last-ten key above is exact and is tried first, so nothing that resolves
+# today can change. It is also North American: ten digits is a whole national
+# number there and nothing anywhere else, so a card saved as "123 45 678" never
+# met the handle +4712345678 and its owner showed as a bare number.
+#
+# The fallback is libphonenumber's rule, which is what Contacts runs on: give a
+# number saved without a country code the Mac's own region, and call two
+# numbers the same when their calling codes are equal and one national number
+# ends with the other. Two guards on top: a floor of seven shared digits (a
+# local number), and a North American card shorter than ten digits is missing
+# its area code and matches nothing — Contacts would guess; Blip does not.
+
+_GLOBAL_PREFS = os.path.expanduser("~/Library/Preferences/.GlobalPreferences.plist")
+_LOCAL_NUMBER_DIGITS = 7
+
+Phone = tuple[str, str]   # (calling code, national number), digits only
+
+
+def _calling_code_for_locale(locale: str) -> str | None:
+    """"en_US@rg=nozzzz" (a region override) or "nb_NO" -> "47"; None when unknown."""
+    m = re.search(r"rg=([a-z]{2})", locale, re.I) or re.search(r"_([A-Z]{2})", locale)
+    cc = REGION_TO_CALLING_CODE.get(m.group(1).upper()) if m else None
+    return str(cc) if cc else None
+
+
+@functools.lru_cache(maxsize=None)
+def _home_calling_code() -> str | None:
+    """The Mac's region as a calling code, from AppleLocale."""
+    try:
+        with open(_GLOBAL_PREFS, "rb") as f:
+            return _calling_code_for_locale(str(plistlib.load(f).get("AppleLocale", "")))
+    except (OSError, plistlib.InvalidFileException):
+        return None
+
+
+def _parse_phone(raw: str) -> Phone | None:
+    """"+47 123 45 678" and "0047…" split on the calling code; "123 45 678"
+    takes the Mac's region. None when neither applies."""
+    s = (raw or "").strip()
+    digits = _digits(s)
+    if s.startswith("+"):
+        return split_calling_code(digits)
+    if s.startswith("00"):
+        return split_calling_code(digits[2:])
+    home = _home_calling_code()
+    return (home, digits) if home and digits else None
+
+
+def _same_number(handle: Phone, card: Phone) -> bool:
+    """libphonenumber's SHORT_NSN_MATCH with Blip's two guards (see above)."""
+    if card[0] != handle[0]:
+        return False
+    if card[0] == "1" and len(card[1]) < 10:
+        return False
+    for nsn in {card[1], card[1].removeprefix("0")}:   # a saved trunk zero (07700…) is not in the handle
+        if min(len(nsn), len(handle[1])) >= _LOCAL_NUMBER_DIGITS and (handle[1].endswith(nsn) or nsn.endswith(handle[1])):
+            return True
+    return False
+
+
+# Supported entry point. contact-save imports these two names to check a new
+# card against the numbers Contacts already holds, so they are a contract, not
+# an implementation detail: a sync-bridge.sh re-vendor that renames either
+# private function fails loudly here at import instead of silently turning
+# every regional duplicate check into "unavailable".
+parse_phone = _parse_phone
+same_number = _same_number
+
+
+def _card_name(first, last, org, nick) -> str:
+    """The name a ZABCDRECORD row shows: first + last, else organisation, else nickname."""
+    return " ".join(filter(None, [first, last])).strip() or org or nick or ""
+
+
+def _name_key(name: str) -> str:
+    """Spelling-insensitive identity of a name WITHIN one source. Two cards in
+    one book sharing a number are two people when their names differ, but
+    "Mom ❤️" and "Mom❤️" — a space, a capital, a compatibility form — are
+    one card saved twice. Treating those as strangers left the most talked-to
+    person in the list as a bare number, with no photo."""
+    return "".join(unicodedata.normalize("NFKC", name or "").casefold().split())
+
+
+def _same_person(a: str, b: str) -> str | None:
+    """The name to show when ONE source holds names `a` and `b` on one key, or
+    None when they are two people. The same name spelled twice (_name_key) is one
+    card saved twice; the first spelling stays. So is a name whose words lead the
+    other's: "Amber" beside "Amber Newsom" on one number is one person saved once
+    in a hurry and once in full, and the fuller name wins. Words, not letters:
+    "Ann" never leads "Anna Smith". Different words ("Dana Park", "Dana Reyes")
+    stay two people. Longer-wins keeps card order out of it: names that are one
+    person form a chain, each leading the next, so a running longest still meets
+    any name that does not belong (Amber, Amber Newsom, Amber Lee → nobody)."""
+    if not _name_key(a) or not _name_key(b):
+        return None
+    if _name_key(a) == _name_key(b):
+        return a
+    wa = unicodedata.normalize("NFKC", a).casefold().split()
+    wb = unicodedata.normalize("NFKC", b).casefold().split()
+    if wa == wb[: len(wa)]:
+        return b
+    if wb == wa[: len(wb)]:
+        return a
+    return None
+
+
+def _one_person(con: sqlite3.Connection, pks: set) -> list[int]:
+    """The records in `pks`, oldest first, when they are one person under
+    _same_person; [] when they are two (or nameless). Photos follow the rule
+    names follow: the first of the duplicates carrying a picture wins."""
+    if not pks:
+        return []
+    if len(pks) == 1:
+        return list(pks)
+    marks = ",".join("?" * len(pks))
+    rows = con.execute(
+        f"SELECT Z_PK, ZFIRSTNAME, ZLASTNAME, ZORGANIZATION, ZNICKNAME "
+        f"FROM ZABCDRECORD WHERE Z_PK IN ({marks}) ORDER BY Z_PK", sorted(pks)
+    ).fetchall()
+    if len(rows) != len(pks):
+        return []
+    name: str | None = _card_name(*rows[0][1:])
+    for r in rows[1:]:
+        name = _same_person(name, _card_name(*r[1:])) if name is not None else None
+    return sorted(pks) if name else []
+
+
+def _vote(local: dict, key, name: str) -> None:
+    """One source's answer for a key: the single name it gives, or None once two
+    people have collided — and None STAYS None. The old one-liner let a third
+    card with the same number resurrect a name after two had cancelled out
+    (Alice, Bob → ambiguous; Carol → "Carol") (Astra #2). One person saved
+    twice (_same_person) is not a collision."""
+    if key in local:
+        if local[key] is not None:
+            local[key] = _same_person(local[key], name)
+    else:
+        local[key] = name
+
+
+_EXACT_SEEN: set = set()                             # every exact key ANY source carried, ambiguous or not
+_NAME_INDEX: dict[str, str] | None = None            # exact keys: last-ten digits, lowercased email
+_PHONE_INDEX: dict[Phone, str] | None = None          # every saved number, parsed, for the region-aware fallback
+# The same cards bucketed by their last seven digits. _same_number only ever
+# matches when one national number is a SUFFIX of the other with a floor of
+# seven digits — so the last seven always agree, and a candidate that does not
+# share them cannot match. Without this, every handle that missed the exact
+# key scanned the whole address book: 298 conversations cost 60,112
+# _same_number calls (46 ms of a 292 ms `chats`).
+_PHONE_SUFFIX: dict[str, list[tuple[Phone, str]]] | None = None
+_NAME_CACHE: dict[str, str | None] = {}               # handle -> resolved name, per process
+
+
+def _is_dm_id(s: str | None) -> bool:
+    """True for a chat_identifier that names a PERSON rather than a group.
+
+    Groups are `chat<digits>` or 32 hex chars (see cmd_groups); a DM's
+    chat_identifier IS the counterpart's handle. The guard matters: name_for
+    keys on the last ten digits, so a group id's digits could otherwise
+    collide with a real contact, and a group member's name must come from the
+    sender alone or your own messages get labelled with the group.
+    """
+    s = (s or "").strip()
+    if not s:
+        return False
+    if "@" in s:
+        return True
+    if re.fullmatch(r"chat\d+", s) or re.fullmatch(r"[0-9a-f]{32}", s, re.I):
+        return False
+    return bool(re.fullmatch(r"\+?\d[\d\s\-().]*", s))
+
+
+def _dm_name(handle: str | None, chat_identifier: str | None) -> str | None:
+    """The name to show for a row. An OUTBOUND row has no handle, and both
+    JSON paths used to fall through to the raw chat key — so a one-to-one
+    conversation was labelled with a phone number for exactly as long as your
+    own message was the newest, and flipped back when they replied (#17,
+    @znayer). For a DM the conversation IS the person, so resolve that.
+    """
+    if handle:
+        return name_for(handle)
+    return name_for(chat_identifier) if _is_dm_id(chat_identifier) else None
+
+
+_SHORT_NAMES: dict[str, set[str]] = {}
+
+
+def name_for(handle: str | None) -> str | None:
+    """Resolve a Messages handle (phone or email) to a Contacts display name.
+    Lazily builds an in-memory index from all AddressBook source DBs on first
+    call. Returns None if no contact match."""
+    global _NAME_INDEX, _PHONE_INDEX, _PHONE_SUFFIX
+    if not handle:
+        return None
+    # Same handle, same answer: `recent 150` asks for a couple of dozen people
+    # over and over, and on the serve channel the index outlives the request
+    # anyway. Reset with _forget_contacts() when the address book changes.
+    if handle in _NAME_CACHE:
+        return _NAME_CACHE[handle]
+    if _NAME_INDEX is None:
+        # One person usually exists in SEVERAL sources under slightly different
+        # spellings ("Rob" vs "Robert"). That is not ambiguity. Ambiguity is two
+        # DIFFERENT records inside ONE source sharing the key — that source is
+        # skipped for that key. A Family Sharing child's mirrored address book is
+        # not one of yours at all (_ab_sources drops it).
+        # Across sources the OWNER'S book wins outright (see _source_ranks), then
+        # the largest source within that rank. Nothing is summed: counting
+        # sources let a synced directory, or a handful of stale stores, rename
+        # people. _ab_sources() already yields that order, so the first source
+        # that names a key wins.
+        # key -> name -> [best source rank seen, -size of the largest source]
+        votes: dict[str | Phone, dict[str, list]] = {}
+        ranks = _source_ranks()
+        for path in _ab_sources():
+            rank = _rank_of(path, ranks)
+            size = _record_count(path)
+            try:
+                con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+                con.row_factory = sqlite3.Row
+                cards = con.execute(
+                    "SELECT Z_PK AS pk, ZFIRSTNAME AS first, ZLASTNAME AS last, "
+                    "ZORGANIZATION AS org, ZNICKNAME AS nick FROM ZABCDRECORD"
+                ).fetchall()
+                names = {}
+                for card in cards:
+                    full = _card_name(card["first"], card["last"], card["org"], card["nick"])
+                    names[card["pk"]] = full
+                    short = card["first"] or card["nick"] or full
+                    if full and short:
+                        _SHORT_NAMES.setdefault(full, set()).add(short)
+                local: dict[str | Phone, str | None] = {}   # None = ambiguous within this source
+                for r in con.execute(
+                    "SELECT ZOWNER AS pk, ZFULLNUMBER AS num FROM ZABCDPHONENUMBER"
+                ):
+                    name = names.get(r["pk"])
+                    key = _normalize_phone(r["num"] or "")
+                    if name and key:
+                        _vote(local, key, name)
+                    parsed = _parse_phone(r["num"] or "")
+                    if name and parsed:
+                        _vote(local, parsed, name)
+                for r in con.execute(
+                    "SELECT ZOWNER AS pk, ZADDRESS AS addr FROM ZABCDEMAILADDRESS"
+                ):
+                    name = names.get(r["pk"])
+                    addr = (r["addr"] or "").strip().lower()
+                    if name and addr:
+                        _vote(local, addr, name)
+                con.close()
+                for key, name in local.items():
+                    _EXACT_SEEN.add(key)
+                    if name:
+                        slot = votes.setdefault(key, {})
+                        best = [rank, -size]
+                        if name not in slot or best < slot[name]:
+                            slot[name] = best
+            except sqlite3.DatabaseError:
+                continue
+        # Nearest source first; within a rank the largest; dict order breaks a
+        # full tie deterministically (sources arrive path-sorted).
+        resolved = {k: min(v.items(), key=lambda kv: kv[1])[0] for k, v in votes.items()}
+        _NAME_INDEX = {k: n for k, n in resolved.items() if isinstance(k, str)}
+        _PHONE_INDEX = {k: n for k, n in resolved.items() if isinstance(k, tuple)}
+        _PHONE_SUFFIX = {}
+        for card, n in _PHONE_INDEX.items():
+            # Bucket on the stripped variant too: _same_number tries the card
+            # both with and without a saved trunk zero.
+            for nsn in {card[1], card[1].removeprefix("0")}:
+                if len(nsn) >= _LOCAL_NUMBER_DIGITS:
+                    _PHONE_SUFFIX.setdefault(nsn[-_LOCAL_NUMBER_DIGITS:], []).append((card, n))
+    answer = _resolve_name(handle)
+    _NAME_CACHE[handle] = answer
+    return answer
+
+
+def _resolve_name(handle: str) -> str | None:
+    """name_for() minus the memo — the index is built by the time we get here."""
+    if "@" in handle:
+        return _NAME_INDEX.get(handle.strip().lower()) or None
+    hit = _NAME_INDEX.get(_normalize_phone(handle))
+    if hit:
+        return hit
+    # An exact card EXISTS but was ambiguous: that is the answer — never let a
+    # suffix match name a stranger over it (Astra C#2).
+    if _normalize_phone(handle) in _EXACT_SEEN:
+        return None
+    # No exact key: a unique region-aware match names it; two different names do
+    # not. Only cards sharing the last seven digits can match at all, so ask the
+    # bucket rather than the whole book — same answers, one lookup instead of a
+    # scan per unknown number.
+    parsed = _parse_phone(handle)
+    if not parsed:
+        return None
+    nsn = parsed[1]
+    if len(nsn) < _LOCAL_NUMBER_DIGITS:
+        return None
+    bucket = (_PHONE_SUFFIX or {}).get(nsn[-_LOCAL_NUMBER_DIGITS:], ())
+    near = {n for card, n in bucket if _same_number(parsed, card)}
+    return near.pop() if len(near) == 1 else None
+
+
+def short_name_for(handle: str) -> str | None:
+    """Prefer the structured given name; never split a full name on spaces."""
+    full = name_for(handle)
+    choices = _SHORT_NAMES.get(full, set())
+    return next(iter(choices)) if len(choices) == 1 else full
+
+
+def unified_names(handles: list[str]) -> dict[str, dict[str, str]]:
+    """Resolve a bounded set through the same unified-card view Messages uses."""
+    bounded = []
+    seen = set()
+    for value in handles[:128]:
+        if (isinstance(value, str) and 1 <= len(value) <= 320
+                and not re.search(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]", value)
+                and value not in seen):
+            seen.add(value)
+            bounded.append(value)
+    if not bounded or not os.path.isfile(CONTACT_HELPER):
+        return {}
+    try:
+        result = subprocess.run(
+            [CONTACT_HELPER], input=json.dumps({"operation": "names", "handles": bounded}),
+            text=True, capture_output=True, timeout=10, check=False,
+        )
+        payload = json.loads(result.stdout) if result.returncode == 0 else {}
+        rows = payload.get("names") if isinstance(payload, dict) else None
+        if not isinstance(rows, list):
+            return {}
+        return {
+            row["handle"]: {
+                "name": str(row.get("name") or "")[:160],
+                "short": str(row.get("shortName") or row.get("name") or "")[:160],
+            }
+            for row in rows
+            if isinstance(row, dict) and row.get("handle") in seen and row.get("name")
+        }
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+        return {}
+
+
+def _forget_contacts() -> None:
+    """Drop the Contacts indexes so the next lookup rebuilds them. One-shot
+    runs never needed this — the process ended — but the serve channel
+    outlives an edit in Contacts.app."""
+    global _NAME_INDEX, _PHONE_INDEX, _PHONE_SUFFIX
+    _NAME_INDEX = _PHONE_INDEX = _PHONE_SUFFIX = None
+    _EXACT_SEEN.clear()
+    _NAME_CACHE.clear()
+    _SHORT_NAMES.clear()
+    # The region a country-code-less card is read in: memoised for the life of
+    # the process, which on the serve channel outlives a change of region.
+    _home_calling_code.cache_clear()
+
+
+def label(handle: str | None, is_from_me: int, with_names: bool) -> str:
+    """Pretty label for the 'who' column."""
+    if is_from_me:
+        return "me"
+    if not handle:
+        return "?"
+    if with_names:
+        n = name_for(handle)
+        if n:
+            return f"{n} <{handle}>"
+    return handle
+
+
+def open_db() -> sqlite3.Connection:
+    if not os.path.exists(DB_PATH):
+        sys.exit(f"chat.db not found at {DB_PATH}")
+    # mode=ro alone (without immutable=1) so we still see uncommitted WAL writes
+    con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+    # macOS 12 and earlier have no Recently Deleted table: filter without it
+    # instead of dying with a traceback on every command.
+    global MESSAGE_SRC
+    if not con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_recoverable_message_join'"
+    ).fetchone():
+        MESSAGE_SRC = message_src(has_recently_deleted=False)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def decode_attributed_body(blob: bytes | None) -> str | None:
+    """Pull text from the NSAttributedString typedstream blob.
+    Layout after class chain: \\x84\\x01+ <length> <utf-8 bytes>.
+    Length: 1 byte, or 0x81 + u16 LE, or 0x82 + u32 LE."""
+    if not blob:
+        return None
+    i = blob.find(b"NSString")
+    if i == -1:
+        return None
+    marker = blob.find(b"\x84\x01+", i)
+    if marker == -1:
+        return None
+    p = marker + 3
+    if p >= len(blob):
+        return None
+    first = blob[p]
+    if first == 0x81:
+        if p + 3 > len(blob):
+            return None
+        length = struct.unpack_from("<H", blob, p + 1)[0]
+        p += 3
+    elif first == 0x82:
+        if p + 5 > len(blob):
+            return None
+        length = struct.unpack_from("<I", blob, p + 1)[0]
+        p += 5
+    else:
+        length = first
+        p += 1
+    return blob[p : p + length].decode("utf-8", errors="replace")
+
+
+def fmt_ts(apple_ns: int | None) -> str:
+    """WIRE format: UTC, ISO-8601, second precision ("2026-09-07T18:33:12Z").
+
+    Stamps used to cross the bridge as NAIVE Mac-local wall clock, and the
+    Linux side compared them against its OWN clock. Two ways that lied: a Mac
+    in another timezone shifted every read mark by the offset (marks ahead of
+    every message = nothing ever unread), and on the DST fall-back the Mac's
+    own wall clock repeats an hour, so for that hour string order stopped
+    matching real order. Every `a.ts < b.ts` in the client depends on those
+    being the same thing. UTC is monotonic and sorts lexicographically in
+    chronological order; clients convert to local for DISPLAY only.
+    """
+    if not apple_ns:
+        return "?"
+    return dt.datetime.fromtimestamp(
+        apple_ns / 1e9 + APPLE_EPOCH, dt.timezone.utc
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def fmt_ts_local(apple_ns: int | None) -> str:
+    """Mac-local wall clock, for the HUMAN plain-text renders only. A person
+    reading `imsg recent` wants the time they remember, not UTC."""
+    if not apple_ns:
+        return "?"
+    return dt.datetime.fromtimestamp(apple_ns / 1e9 + APPLE_EPOCH).strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+
+
+def message_text(row: sqlite3.Row) -> str:
+    # One malformed blob is ONE row's text, never a dead JSON response for
+    # every message in the window (Astra C#7).
+    try:
+        return _app_card_text(row) or row["text"] or decode_attributed_body(row["attributedBody"]) or ""
+    except Exception:
+        try:
+            return row["text"] or ""
+        except Exception:
+            return ""
+
+
+def _unarchive(blob) -> dict | None:
+    """The NSKeyedArchiver plist in a blob, or None if it is not one."""
+    try:
+        p = plistlib.loads(bytes(blob))
+        return p if isinstance(p.get("$objects"), list) and "root" in p["$top"] else None
+    except Exception:
+        return None
+
+
+_DEREF_BUDGET = 20000
+
+
+def _deref(objs: list, v, depth: int = 0, _path=None, _budget=None):
+    """Follow archive references: UIDs into the object table, NSURL to its
+    string, NSDictionary to a plain dict. Anything deeper than six hops, any
+    UID already on the current path (a cycle), or more than _DEREF_BUDGET
+    steps in total — None. The payload comes from the SENDER: a 1000x1000
+    self-referencing dictionary cost a billion iterations under a depth
+    limit alone (Astra C#5)."""
+    if _path is None:
+        _path = set()
+    if _budget is None:
+        _budget = [_DEREF_BUDGET]
+    _budget[0] -= 1
+    if _budget[0] < 0 or depth > 6:
+        return None
+    if isinstance(v, plistlib.UID):
+        if v.data == 0 or v.data >= len(objs) or v.data in _path:   # $null, out of range, cycle
+            return None
+        _path.add(v.data)
+        try:
+            return _deref(objs, objs[v.data], depth + 1, _path, _budget)
+        finally:
+            _path.discard(v.data)
+    if isinstance(v, dict) and "NS.relative" in v:   # NSURL
+        return _deref(objs, v["NS.relative"], depth + 1, _path, _budget)
+    if isinstance(v, dict) and "NS.keys" in v and "NS.objects" in v:   # NSDictionary
+        keys, vals = v["NS.keys"], v["NS.objects"]
+        if not isinstance(keys, list) or not isinstance(vals, list):   # a hostile shape (Astra C#7)
+            return None
+        out = {}
+        for k, o in zip(keys, vals):
+            dk = _deref(objs, k, depth + 1, _path, _budget)
+            if isinstance(dk, str):
+                out[dk] = _deref(objs, o, depth + 1, _path, _budget)
+            if _budget[0] < 0:
+                return None
+        return out
+    return v
+
+
+def _app_card_text(row) -> str | None:
+    """Messages' own words for an iMessage-app card — Ask to Buy, Fitness
+    sharing, Find My, … The text column holds U+FFFD for these; the payload is
+    an MSMessage archive whose `ldtext` is the sentence Messages shows when the
+    app cannot render the card, then the card's caption, then the app's name.
+    Link cards are not apps and keep their URL. Anything unreadable → None.
+    Apple escapes some of these sentences as HTML ("Photo &amp; Video") and
+    leaves others raw; html.unescape makes them one thing."""
+    if "payload_data" not in row.keys():   # a snippet row, not a base_select row
+        return None
+    bundle = row["balloon_bundle_id"] or ""
+    if not bundle or bundle.endswith("URLBalloonProvider") or not row["payload_data"]:
+        return None
+    p = _unarchive(row["payload_data"])
+    root = _deref(p["$objects"], p["$top"]["root"]) if p else None
+    if not isinstance(root, dict):
+        return None
+    info = root.get("userInfo") if isinstance(root.get("userInfo"), dict) else {}
+    for text in (root.get("ldtext"), info.get("caption"), root.get("an")):
+        if isinstance(text, str) and text.strip():
+            return html.unescape(text.strip())[:500]
+    return None
+
+
+def ordered_pins(data) -> list[set[str]] | None:
+    """``pD.pP`` with each group's ``pZ`` alias folded in, or None when the
+    plist is not in that layout. An EMPTY list is a real answer: Messages'
+    pin list, read in full, with nothing in it. imsg-read verifies Unpin
+    against exactly this, so it must never mistake "unreadable" for "none".
+    """
+    def alias_set(value) -> set[str]:
+        return {value.strip()} if isinstance(value, str) and value.strip() else set()
+
+    pd = data.get("pD") if isinstance(data, dict) else None
+    ordered = pd.get("pP") if isinstance(pd, dict) else None
+    if not isinstance(ordered, (list, tuple)):
+        return None
+    aliases = pd.get("pZ") if isinstance(pd.get("pZ"), dict) else {}
+    out: list[set[str]] = []
+    for pin_id in ordered:
+        ids = alias_set(pin_id)
+        if not ids:
+            continue
+        extra = aliases.get(pin_id)
+        if isinstance(extra, dict):
+            ids |= alias_set(extra.get("o"))
+        out.append(ids)
+    return out
+
+
+def pinned_chat_identifiers() -> list[set[str]]:
+    """Memoised _pinned_chat_identifiers_uncached: the plist only changes when
+    you pin or unpin, and parsing it drives pin_order_for (~22 ms a request)."""
+    global _PINS_CACHE
+    gen = _pins_generation()
+    if _PINS_CACHE is not None and _PINS_CACHE[0] == gen:
+        return _PINS_CACHE[1]
+    out = _pinned_chat_identifiers_uncached()
+    _PINS_CACHE = (gen, out)
+    return out
+
+
+def _pinned_chat_identifiers_uncached() -> list[set[str]]:
+    """Ordered pins from Messages' pinning preferences, one alias set each.
+
+    Observed layout (macOS 15/26, undocumented): ``pD.pP`` is the ORDERED list
+    of pin ids — a handle for a DM, a dashed UUID for a group — and ``pD.pZ``
+    maps a group's pin id to ``{"o": <original group id>, "h": <hash>}``. A
+    pinned group can be stored under either id, so each entry carries both.
+    Flattening every string in the file (the first cut) ranked a group by
+    the position of its ``pZ`` alias, ahead of every DM. When ``pD.pP`` is
+    missing the flatten is the fallback, so an unknown layout still yields
+    something rather than nothing.
+    """
+    def flatten(item, out: list[set[str]], seen: set[str]) -> None:
+        if isinstance(item, str):
+            item = item.strip()
+            if item and item not in seen:
+                seen.add(item)
+                out.append({item})
+        elif isinstance(item, dict):
+            for child in item.values():
+                flatten(child, out, seen)
+        elif isinstance(item, (list, tuple)):
+            for child in item:
+                flatten(child, out, seen)
+
+    for path in PINNING_PLIST_PATHS:
+        try:
+            with open(path, "rb") as f:
+                data = plistlib.load(f)
+        except (OSError, plistlib.InvalidFileException, ValueError, TypeError):
+            continue
+        out = ordered_pins(data)
+        if out is not None:
+            return out
+        flat: list[set[str]] = []
+        flatten(data, flat, set())
+        if flat:
+            return flat
+    return []
+
+
+def expand_pins_via_lookup(con, pins: list[set[str]]) -> list[set[str]]:
+    """Add the live chat_identifier behind every pinned group id.
+
+    A group pin stores iCloud group ids (``pD.pP`` and ``pZ.o``). When the
+    group is re-keyed those ids stop matching any chat row's group_id or
+    original_group_id, and the pin silently fell out of Favorites (LMT,
+    2026-09-26: both of its pin ids matched nothing). Messages itself keeps
+    the mapping in ``chat_lookup`` (domain ``iMessageGroupID``, identifier →
+    chat ROWID), which is how it still shows the pin. Read-only; a missing
+    table (older macOS) leaves the pins unchanged.
+    """
+    try:
+        rows = con.execute(
+            "SELECT l.identifier, c.chat_identifier FROM chat_lookup l "
+            "JOIN chat c ON c.ROWID = l.chat WHERE l.domain = 'iMessageGroupID'"
+        ).fetchall()
+    except sqlite3.Error:
+        return pins
+    lookup: dict[str, set[str]] = {}
+    for identifier, chat_identifier in rows:
+        if identifier and chat_identifier:
+            lookup.setdefault(str(identifier).strip().lower(), set()).add(str(chat_identifier))
+    if not lookup:
+        return pins
+    out = []
+    for pin_ids in pins:
+        extra: set[str] = set()
+        for pin_id in pin_ids:
+            extra |= lookup.get(str(pin_id).strip().lower(), set())
+        out.append(pin_ids | extra)
+    return out
+
+
+def _pin_id(value: str) -> str:
+    """Reduce an Apple chat id (or service-qualified id) to its chat id."""
+    value = str(value or "").strip().lower()
+    for separator in (";+;", ";-;"):
+        if separator in value:
+            value = value.rsplit(separator, 1)[1]
+    return value
+
+
+def _same_chat_id(left: str, right: str) -> bool:
+    left = _pin_id(left)
+    right = _pin_id(right)
+    if left == right:
+        return True
+    # Some preference/database versions omit the plus on phone identifiers.
+    if re.fullmatch(r"\+?[0-9]{5,}", left) and re.fullmatch(r"\+?[0-9]{5,}", right):
+        return left.lstrip("+") == right.lstrip("+")
+    # Pins store a dashed UUID; chat_identifier for newer groups is 32 hex.
+    left_hex = left.replace("-", "")
+    right_hex = right.replace("-", "")
+    if re.fullmatch(r"[0-9a-f]{32}", left_hex) and re.fullmatch(r"[0-9a-f]{32}", right_hex):
+        return left_hex == right_hex
+    return False
+
+
+def pin_order_for(pins: list[set[str]], *candidates: str | None) -> int | None:
+    """Return the Messages pin position for one conversation, or None.
+
+    DMs are pinned by handle (chat_identifier / guid). GROUPS are pinned by
+    the chat row's `group_id` (or `original_group_id`) — dashed UUIDs that
+    never equal the chat_identifier (chat<digits>) or the guid
+    (any;+;chat<digits>), so a pinned group was invisible without them.
+
+    Pass every identifier in the conversation cluster, not just the live
+    row: a re-keyed group's pin stays on a retired row's group_id, and a
+    merged DM (phone + email, same group_id) is pinned by whichever handle
+    was tapped.
+    """
+    ids = [c for c in candidates if c]
+    for index, pin_ids in enumerate(pins):
+        for pin_id in pin_ids:
+            if any(_same_chat_id(pin_id, c) for c in ids):
+                return index
+    return None
+
+
+# ---------- --rich enrichment (tapbacks, stickers, read receipts, replies, attachments) ----------
+
+# Tapback rows are their own messages pointing at a target via
+# associated_message_guid ("p:0/<GUID>" / "bp:<GUID>"). 2xxx adds, 3xxx removes;
+# a sender's latest row for a target wins.
+TAPBACK_EMOJI = {0: "❤️", 1: "\U0001f44d", 2: "\U0001f44e",
+                 3: "\U0001f602", 4: "‼️", 5: "❓"}
+
+_COLS: set[str] | None = None
+
+
+def _has_col(con, name: str) -> bool:
+    global _COLS
+    if _COLS is None:
+        _COLS = {r["name"] for r in con.execute("PRAGMA table_info(message)")}
+    return name in _COLS
+
+
+def _strip_assoc(guid: str | None) -> str:
+    """'p:0/ABC' / 'bp:ABC' / 'ABC' → 'ABC'."""
+    if not guid:
+        return ""
+    if "/" in guid:
+        return guid.rsplit("/", 1)[1]
+    if ":" in guid:
+        return guid.rsplit(":", 1)[1]
+    return guid
+
+
+def _assoc_part(guid: str | None) -> int:
+    """The body-part index in p:N/GUID; a balloon/bare GUID targets part 0."""
+    match = re.match(r"^p:(\d{1,6})/", guid or "")
+    return int(match.group(1)) if match else 0
+
+
+def _row_value(row, key, default=None):
+    # Older schemas and callers' projected rows need not have new columns.
+    try:
+        return row[key]
+    except (KeyError, IndexError):
+        return default
+
+
+def _small_plist_dict(blob) -> dict:
+    """Sticker metadata is untrusted, optional, and never an executable archive."""
+    if not isinstance(blob, (bytes, bytearray, memoryview)) or len(blob) > 65536:
+        return {}
+    try:
+        value = plistlib.loads(bytes(blob))
+        return value if isinstance(value, dict) else {}
+    except (plistlib.InvalidFileException, ExpatError, ValueError, TypeError, OverflowError, RecursionError):
+        return {}
+
+
+def _sticker_number(value, low, high):
+    # Apple's geometry values are usually decimal strings. Never accept a
+    # boolean, NaN, infinity, or an enormous value as a layout coordinate.
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        return None
+    try:
+        number = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) and low <= number <= high else None
+
+
+def _sticker_label(value, limit=160) -> str:
+    if not isinstance(value, str):
+        return ""
+    return "".join(c for c in value if not unicodedata.category(c).startswith("C"))[:limit].strip()
+
+
+def sticker_metadata(row, force=False) -> dict | None:
+    """Recognize by Messages' flag or association, never by size/name/MIME.
+
+    sticker_user_info uses sxs/sys (normalized center), ssa (scale), sro
+    (clockwise radians), spw (parent preview width), and pid (source bundle).
+    See docs/STICKERS.md for the independently inspected format sources.
+    Unknown/malformed geometry falls back to a separate attached-sticker row.
+    No raw plist, path, or arbitrary metadata is forwarded.
+    """
+    if not (force or _row_value(row, "is_sticker") == 1):
+        return None
+    info = _small_plist_dict(_row_value(row, "sticker_user_info"))
+    attribution = _small_plist_dict(_row_value(row, "attribution_info"))
+    bundle = info.get("pid", "")
+    bundle = bundle.rsplit(":", 1)[-1] if isinstance(bundle, str) else ""
+    source = {
+        "com.apple.messages.genmoji": "genmoji",
+        "com.apple.Animoji.StickersApp.MessagesExtension": "memoji",
+        "com.apple.Jellyfish.Animoji": "memoji",
+        "com.apple.Stickers.UserGenerated.MessagesExtension": "user",
+    }.get(bundle, "app" if bundle else "unknown")
+    label = _sticker_label(_row_value(row, "emoji_description")) or _sticker_label(attribution.get("accessl"))
+    out = {"source": source, "label": label or ("Memoji" if source == "memoji" else "Sticker")}
+    name = _sticker_label(attribution.get("name"), 80)
+    if name:
+        out["app_name"] = name
+    placement = {key: _sticker_number(info.get(raw), low, high) for key, raw, low, high in (
+        ("x", "sxs", -3, 3), ("y", "sys", -3, 3),
+        ("scale", "ssa", 0.1, 4), ("rotation", "sro", -math.pi * 2, math.pi * 2),
+    )}
+    if all(value is not None for value in placement.values()):
+        parent_width = _sticker_number(info.get("spw"), 1, 10000)
+        if parent_width is not None:
+            placement["parentWidth"] = parent_width
+        out["placement"] = placement
+    mime = (_row_value(row, "mime") or "").lower()
+    out["animated"] = mime in ("image/gif", "image/apng", "image/heics", "image/heic-sequence", "image/heif-sequence") or mime.startswith("video/")
+    return out
+
+
+def sticker_attachment_columns(con):
+    """Optional fields were introduced in different macOS releases."""
+    names = {_pragma_name(r) for r in con.execute("PRAGMA table_info(attachment)")}
+    fields = {"is_sticker": "0", "sticker_user_info": "NULL", "attribution_info": "NULL",
+              "emoji_image_short_description": "NULL"}
+    return ", ".join(
+        ("a." + field if field in names else default) + " AS " +
+        ("emoji_description" if field == "emoji_image_short_description" else field)
+        for field, default in fields.items()
+    )
+
+
+def sticker_flag_sql(con):
+    return "a.is_sticker" if any(_pragma_name(r) == "is_sticker" for r in con.execute("PRAGMA table_info(attachment)")) else "0"
+
+
+def _effect_name(style_id: str | None) -> str | None:
+    """'com.apple.messages.effect.CKConfettiEffect' → 'confetti'."""
+    if not style_id:
+        return None
+    last = style_id.rsplit(".", 1)[-1]
+    if last.startswith("CK"):
+        last = last[2:]
+    if last.endswith("Effect"):
+        last = last[: -len("Effect")]
+    return last.lower() or None
+
+
+def _chunked_in(con, sql_tmpl: str, ids: list, chunk: int = 500):
+    for i in range(0, len(ids), chunk):
+        part = ids[i : i + chunk]
+        marks = ",".join("?" * len(part))
+        yield from con.execute(sql_tmpl.format(marks=marks), part)
+
+
+def _parse_rich_link(blob: bytes) -> dict | None:
+    """Decode a URL balloon's payload_data (NSKeyedArchiver plist wrapping an
+    LPLinkMetadata) into {url, title, summary, image_index}. image_index
+    indexes the message's .pluginPayloadAttachment rows (ROWID order), which
+    hold the preview PNGs. Best-effort: any oddity → None."""
+    p = _unarchive(blob)
+    if not p:
+        return None
+    objs = p["$objects"]
+
+    def deref(v):
+        return _deref(objs, v)
+
+    md = None
+    for o in objs:
+        if isinstance(o, dict) and "richLinkMetadata" in o:
+            md = deref(o["richLinkMetadata"])
+            break
+    if not isinstance(md, dict):
+        for o in objs:  # bare LPLinkMetadata archives
+            if isinstance(o, dict) and "URL" in o and "title" in o:
+                md = o
+                break
+    if not isinstance(md, dict):
+        return None
+    url = deref(md.get("URL")) or deref(md.get("originalURL"))
+    title = deref(md.get("title"))
+    summary = deref(md.get("summary"))
+    idx = None
+    for key in ("image", "icon"):
+        im = deref(md.get(key))
+        if isinstance(im, dict) and isinstance(im.get("richLinkImageAttachmentSubstituteIndex"), int):
+            idx = im["richLinkImageAttachmentSubstituteIndex"]
+            break
+    if not isinstance(url, str) or not url:
+        return None
+    return {
+        "url": url[:2048],
+        "title": (title if isinstance(title, str) else "")[:300],
+        "summary": (summary if isinstance(summary, str) else "")[:500],
+        "image_index": idx,
+    }
+
+
+def _unsent(summary_info) -> bool:
+    """True when message_summary_info lists withdrawn parts (`rp`).
+
+    macOS 26 records an Undo Send as an edit: date_edited is stamped, the body
+    is cleared, and date_retracted stays 0 — `rp` in this plist is the only
+    trace. A real edit carries `ec` (the history) and no `rp`. Anything
+    unreadable is not an unsend."""
+    try:
+        return bool(plistlib.loads(bytes(summary_info)).get("rp"))
+    except (plistlib.InvalidFileException, ValueError, TypeError, AttributeError):
+        return False
+
+
+def _edit_flags(date_edited, date_retracted, summary_info) -> dict:
+    """An unsend is not an edit, whatever date_edited says."""
+    if date_retracted or _unsent(summary_info):
+        return {"retracted": True}
+    return {"edited": True} if date_edited else {}
+
+
+# A reaction is sent after the message it reacts to, so the reactions to a
+# window of messages are searched for from the window's oldest message onward,
+# not through every message ever received: that scan was 93 ms of a 100 ms
+# conversation load on a 282,650-message chat.db, and `message_idx_date` brings
+# it to 2 ms. The margin exists because clocks disagree: on the real database 3
+# of 28,305 reactions are stamped BEFORE their target, the worst by 0.83 days.
+# 90 days is 100 times that. Anything the bound cannot vouch for (no usable
+# date in the window) takes the unbounded query, which is also the test oracle.
+# The rows are sorted by ROWID in Python: that is the order the old table scan
+# returned them in, while the date index returns date order and would reorder the
+# reactions shown on a message. (An ORDER BY in SQL makes the planner prefer the
+# full scan again, which is what the plan test guards.)
+TAPBACK_SKEW_NS = 90 * 86400 * 10**9
+
+
+def _tapback_floor(rows, skew_ns=TAPBACK_SKEW_NS):
+    """Oldest Apple-ns stamp a reaction to any of `rows` can carry, or None."""
+    if skew_ns is None:
+        return None
+    dates = [d for d in (_row_value(r, "date") for r in rows) if isinstance(d, int) and not isinstance(d, bool) and d > 0]
+    return min(dates) - skew_ns if dates else None
+
+
+def enrich(con, rows, with_names: bool, skew_ns=TAPBACK_SKEW_NS):
+    """Per-ROWID extras for --rich JSON. Returns (kept_rows, extras) where
+    tapback rows are folded onto their targets and dropped from kept_rows.
+    `skew_ns=None` reads every reaction in the database (the old behaviour)."""
+    rows = list(rows)
+    has_emoji = _has_col(con, "associated_message_emoji")
+    has_edit = _has_col(con, "date_edited")
+
+    kept = [r for r in rows if not (r["assoc_type"] and 2000 <= r["assoc_type"] < 4000)]
+    targets = {r["guid"]: r["ROWID"] for r in kept if r["guid"]}
+    extras: dict[int, dict] = {r["ROWID"]: {} for r in kept}
+    # An associated sticker can be inside the window while its parent is
+    # outside it. Keep it visible as a standalone sticker in that case.
+    orphans = {r["ROWID"]: r for r in rows if r["assoc_type"] == 2007
+               and _strip_assoc(_row_value(r, "assoc_guid")) not in targets}
+    orphan_targets = {_strip_assoc(_row_value(r, "assoc_guid")) for r in orphans.values()}
+    legacy_stickers = []
+
+    # Tapbacks: every assoc row from the window's oldest message onward
+    # (type-filtered), net per sender+target. See TAPBACK_SKEW_NS.
+    emoji_col = ", m.associated_message_emoji AS emo" if has_emoji else ""
+    floor = _tapback_floor(rows, skew_ns)
+    latest: dict[tuple[str, str, int], sqlite3.Row] = {}
+    for r in sorted(con.execute(
+        f"""SELECT m.ROWID AS mid, m.guid, m.associated_message_guid AS ag, m.associated_message_type AS t,
+                   m.is_from_me, m.date, h.id AS handle{emoji_col}
+            FROM {MESSAGE_SRC} m LEFT JOIN handle h ON h.ROWID = m.handle_id
+            WHERE {"m.date >= ? AND " if floor is not None else ""}(m.associated_message_type = 1000
+                  OR m.associated_message_type BETWEEN 2000 AND 3999)""",
+        () if floor is None else (floor,),
+    ), key=lambda r: _row_value(r, "mid", 0)):
+        tg = _strip_assoc(r["ag"])
+        if tg not in targets and tg not in orphan_targets:
+            continue
+        if r["t"] == 1000:
+            # A dragged sticker is additive, not the sender's one tapback
+            # slot. Several stickers from the same person must all survive.
+            if tg in targets:
+                legacy_stickers.append(r)
+            continue
+        who = "me" if r["is_from_me"] else (r["handle"] or "?")
+        key = (who, tg, _assoc_part(r["ag"]))
+        if key not in latest or (r["date"], _row_value(r, "mid", 0)) > (latest[key]["date"], _row_value(latest[key], "mid", 0)):
+            latest[key] = r
+    sticker_rows = list(legacy_stickers)
+    for (who, tg, part), r in latest.items():
+        if tg not in targets:
+            # Only the currently active sticker is shown, not a later
+            # removed/replaced sticker that happened to fall in the window.
+            if r["t"] == 2007 and _row_value(r, "mid") in orphans:
+                kept.append(orphans[r["mid"]])
+                extras[r["mid"]] = {"sticker_orphan": True}
+            continue
+        # A rendered reaction (or its removal) is newer activity than the
+        # target bubble. Preserve its timestamp for the client's read boundary.
+        e = extras[targets[tg]]
+        activity = fmt_ts(r["date"])
+        e["activity_ts"] = max(e.get("activity_ts", ""), activity)
+        if not (2000 <= r["t"] < 3000):
+            continue  # net-removed
+        if r["t"] == 2007:
+            sticker_rows.append(r)
+            continue  # a sticker has image bytes, never a made-up star emoji
+        kind = r["t"] - 2000
+        emoji = (r["emo"] if has_emoji and r["emo"] else None) or TAPBACK_EMOJI.get(kind, "⭐")
+        extras[targets[tg]].setdefault("tapbacks", []).append({
+            "emoji": emoji,
+            "from_me": bool(r["is_from_me"]),
+            "by": None if r["is_from_me"] else (name_for(r["handle"]) if with_names else None) or r["handle"],
+            **({"kind": "emoji"} if kind == 6 else {}),
+        })
+
+    # Fold sticker events onto their parent, even when the event itself fell
+    # outside the query window. The target's display date stays unchanged.
+    sticker_destinations = {}
+    for r in sticker_rows:
+        mid = r["mid"]
+        target = targets[_strip_assoc(r["ag"])]
+        if mid == target:
+            continue  # malformed self-reference
+        sticker_destinations[mid] = (target, r)
+        e = extras[target]
+        e["activity_ts"] = max(e.get("activity_ts", ""), fmt_ts(r["date"]))
+    # A sticker can itself be the target of another sticker. Keep both on
+    # the surviving root bubble; coordinates relative to a removed sticker
+    # are not coordinates relative to the root, so those use the strip.
+    nested_stickers = set()
+    for mid in list(sticker_destinations):
+        target, event = sticker_destinations[mid]
+        seen = {mid}
+        while target in sticker_destinations and target not in seen:
+            seen.add(target)
+            target = sticker_destinations[target][0]
+        if target in seen:
+            del sticker_destinations[mid]  # malformed cycle: keep the event row
+        elif target != sticker_destinations[mid][0]:
+            sticker_destinations[mid] = (target, event)
+            nested_stickers.add(mid)
+            extras[target]["activity_ts"] = max(extras[target].get("activity_ts", ""), fmt_ts(event["date"]))
+    kept = [r for r in kept if r["ROWID"] not in sticker_destinations]
+    # Preserve the input chronology after adding orphan 2007 rows.
+    order = {r["ROWID"]: i for i, r in enumerate(rows)}
+    kept.sort(key=lambda r: order[r["ROWID"]])
+
+    # Attachments. transfer_name is null mid-download; .pluginPayloadAttachment
+    # blobs are rich-link-preview internals (a URL message can carry four of
+    # them), not user files — both are noise to a client.
+    rowids = [r["ROWID"] for r in kept] + list(sticker_destinations)
+    force_stickers = {r["ROWID"] for r in kept if r["assoc_type"] in (1000, 2007)} | set(sticker_destinations)
+    attachment_fields = sticker_attachment_columns(con)
+    for a in _chunked_in(
+        con,
+        f"""SELECT maj.message_id AS mid, a.ROWID AS aid, a.transfer_name AS name,
+                  {attachment_mime_sql(con)} AS mime, a.total_bytes AS bytes, {attachment_fields}
+           FROM message_attachment_join maj
+           JOIN attachment a ON a.ROWID = maj.attachment_id
+           WHERE (a.transfer_name IS NULL OR a.transfer_name NOT LIKE '%.pluginPayloadAttachment')
+             AND maj.message_id IN ({{marks}})""",
+        rowids,
+    ):
+        # id as a STRING: attachment ROWIDs are 64-bit and JS number
+        # consumers lose precision past 2^53.
+        attachment = {"id": str(a["aid"]), "name": a["name"] or "Sticker", "mime": a["mime"], "bytes": a["bytes"]}
+        sticker = sticker_metadata(a, force=a["mid"] in force_stickers)
+        if a["name"] is None and sticker is None:
+            continue  # unfinished ordinary transfer, not a displayable file
+        if sticker is not None:
+            attachment["sticker"] = sticker
+        extras.setdefault(a["mid"], {}).setdefault("attachments", []).append(attachment)
+
+    for mid in force_stickers:
+        if not extras.get(mid, {}).get("attachments"):
+            extras.setdefault(mid, {})["attachments"] = [{"id": "", "name": "Sticker", "mime": None, "bytes": None,
+                "sticker": {"source": "unknown", "label": "Sticker", "animated": False}}]
+
+    for mid, (target, r) in sticker_destinations.items():
+        attachments = extras.get(mid, {}).get("attachments", [])
+        if not attachments:
+            attachments = [{"id": "", "name": "Sticker", "mime": None, "bytes": None,
+                            "sticker": {"source": "unknown", "label": "Sticker", "animated": False}}]
+        for attachment in attachments:
+            overlay = {"attachment": attachment, "guid": r["guid"] or "", "part": _assoc_part(r["ag"]),
+                       "from_me": bool(r["is_from_me"]), "ts": fmt_ts(r["date"]),
+                       "by": None if r["is_from_me"] else (name_for(r["handle"]) if with_names else None) or r["handle"]}
+            if r["t"] == 2007:
+                overlay["reaction"] = True
+            placement = attachment.get("sticker", {}).get("placement")
+            if placement is not None and mid not in nested_stickers:
+                overlay["placement"] = placement
+            elif mid in nested_stickers:
+                # Preserve attribution but never apply the old target's
+                # coordinate system to an unrelated body part.
+                attachment = dict(attachment)
+                attachment["sticker"] = {k: v for k, v in attachment.get("sticker", {}).items() if k != "placement"}
+                overlay["attachment"] = attachment
+            extras[target].setdefault("stickers", []).append(overlay)
+
+    # Rich-link cards: the balloon payload names the URL/title/summary; the
+    # preview image is the nth .pluginPayloadAttachment row of the message.
+    payload_ids: dict[int, list[int]] = {}
+    link_rows = [r for r in kept if (r["balloon_bundle_id"] or "").endswith("URLBalloonProvider") and r["payload_data"]]
+    if link_rows:
+        for a in _chunked_in(
+            con,
+            """SELECT maj.message_id AS mid, a.ROWID AS aid
+               FROM message_attachment_join maj JOIN attachment a ON a.ROWID = maj.attachment_id
+               WHERE a.transfer_name LIKE '%.pluginPayloadAttachment' AND a.total_bytes > 0
+                 AND maj.message_id IN ({marks}) ORDER BY a.ROWID""",
+            [r["ROWID"] for r in link_rows],
+        ):
+            payload_ids.setdefault(a["mid"], []).append(a["aid"])
+        for r in link_rows:
+            link = _parse_rich_link(r["payload_data"])
+            if not link:
+                continue
+            ids = payload_ids.get(r["ROWID"], [])
+            idx = link.pop("image_index")
+            link["image_id"] = str(ids[idx]) if isinstance(idx, int) and 0 <= idx < len(ids) else (str(ids[0]) if ids else "")
+            extras[r["ROWID"]]["link"] = link
+
+    # Inline-reply context: resolve originator guids (often outside the window).
+    origins = sorted({r["orig_guid"] for r in kept if r["orig_guid"]})
+    osnip: dict[str, dict] = {}
+    if origins:
+        for o in _chunked_in(
+            con,
+            f"SELECT ROWID, guid, text, attributedBody, is_from_me FROM {MESSAGE_SRC} m WHERE guid IN ({{marks}})",
+            origins,
+        ):
+            osnip[o["guid"]] = {
+                "text": (o["text"] or decode_attributed_body(o["attributedBody"]) or "")[:120],
+                "from_me": bool(o["is_from_me"]),
+                "rowid": o["ROWID"],
+            }
+        # A reply to a picture has no text to quote, so the context names the file.
+        bare = {v["rowid"]: k for k, v in osnip.items() if not v["text"].replace("\ufffc", "").strip()}
+        origin_files: dict[str, list] = {}
+        if bare:
+            for a in _chunked_in(
+                con,
+                """SELECT maj.message_id AS mid, a.ROWID AS aid, a.transfer_name AS name, a.mime_type AS mime
+                   FROM message_attachment_join maj JOIN attachment a ON a.ROWID = maj.attachment_id
+                   WHERE a.transfer_name NOT LIKE '%.pluginPayloadAttachment' AND maj.message_id IN ({marks})
+                   ORDER BY a.ROWID""",
+                list(bare),
+            ):
+                origin_files.setdefault(bare[a["mid"]], []).append(
+                    {"id": str(a["aid"]), "name": a["name"] or "file", "mime": a["mime"]})
+        for snip in osnip.values():
+            del snip["rowid"]
+
+    for r in kept:
+        e = extras[r["ROWID"]]
+        if r["is_from_me"] and r["date_read"]:
+            e["read_at"] = fmt_ts(r["date_read"])
+        if r["is_from_me"] and r["is_delivered"] and r["service"] in ("iMessage", "RCS"):
+            e["delivered"] = True
+        if has_edit:
+            e.update(_edit_flags(r["date_edited"], r["date_retracted"], r["message_summary_info"]))
+        if r["orig_guid"] and r["orig_guid"] in osnip:
+            e["reply_to"] = dict(osnip[r["orig_guid"]])
+            e["reply_to"]["guid"] = r["orig_guid"]
+            files = origin_files.get(r["orig_guid"])
+            if files:
+                # thread_originator_part opens with the part replied to ("2:0:1").
+                part = str(r["orig_part"] or "0").split(":")[0]
+                index = int(part) if part.isdecimal() else 0
+                e["reply_to"]["attachment"] = files[index] if index < len(files) else files[0]
+        fx = _effect_name(r["style_id"])
+        if fx:
+            e["effect"] = fx
+        if r["is_audio_message"]:
+            e["audio"] = True
+    return kept, extras
+
+
+def render(rows, as_json: bool, with_names: bool = True, con=None, rich: bool = False) -> None:
+    if as_json:
+        extras: dict[int, dict] = {}
+        if rich and con is not None:
+            rows, extras = enrich(con, rows, with_names)
+        out = []
+        for r in rows:
+            row = {
+                # Stable identity for clients (toast dedupe, read ledgers): a
+                # message's text can change between polls (body decoded after
+                # the row lands) and its ts can sit ahead of the client's clock.
+                "id": r["ROWID"],
+                "ts": fmt_ts(r["date"]),
+                "from_me": bool(r["is_from_me"]),
+                "handle": r["handle"],
+                "name": _dm_name(r["handle"], r["chat_identifier"]) if with_names else None,
+                "service": r["service"],
+                "chat": r["room_name"] or r["chat_identifier"],
+                "text": message_text(r),
+                # Apple-side read: message.is_read, synced from the iPhone.
+                # Do NOT fold in chat.last_read_message_timestamp — Mark as
+                # Unread leaves the cursor ahead of the row while is_read=0,
+                # which is exactly the blue-dot state Messages shows.
+                "read": bool(r["is_from_me"]) or bool(r["is_read"]),
+                # edited / retracted ride the plain rows as well: the collector
+                # polls without --rich, and its self-thread unsend handling
+                # (dedupeSelfEcho) never saw the flag (Astra #16).
+                **_edit_flags(r["date_edited"], r["date_retracted"], r["message_summary_info"]),
+                # Tapback rows are messages too, but no Apple client counts
+                # them toward a badge — flag them so clients can match.
+                "tapback": bool(r["assoc_type"] and 2000 <= r["assoc_type"] < 4000),
+                # Delivery failure code on OWN messages (0 = fine). AppleScript
+                # reports success for sends that die later; this is the only
+                # place the truth lands (e.g. 25 = attachment not readable).
+                "error": int(r["error"] or 0) if r["is_from_me"] else 0,
+            }
+            if _is_pending_schedule(r["schedule_type"], r["schedule_state"]):
+                row["scheduled"] = True   # ts is the time it WILL send
+            if rich:
+                row["guid"] = r["guid"]
+                row.update(extras.get(r["ROWID"], {}))
+            out.append(row)
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+        return
+    for r in rows:
+        who = label(r["handle"], r["is_from_me"], with_names)
+        text = message_text(r).replace("\n", " | ")
+        chat = r["room_name"] or r["chat_identifier"] or ""
+        chat_tag = f" [{chat}]" if chat and chat != (r["handle"] or "") else ""
+        print(f"{fmt_ts_local(r['date'])}  {who:>30}{chat_tag}: {text}")
+
+
+# Two kinds of rows live in the message table without being messages. Both are
+# hidden at the source, so every query — recent, thread, chats, unread — agrees.
+#
+#   Recently Deleted: the 30-day bin, synced from the iPhone via Messages in
+#   iCloud. Left in, a conversation deleted on the phone lingers in every client
+#   for a month. IMSG_INCLUDE_DELETED=1 shows them.
+#
+#   Announcements (item_type != 0): someone joined or left, a rename, location
+#   sharing started or stopped. Messages.app draws them as grey centered text
+#   and never marks them read, so left in they surface as empty bubbles that
+#   count as unread forever. Group names are still recovered from rename rows;
+#   cmd_groups reads the raw table for that.
+HIDE_DELETED = os.environ.get("IMSG_INCLUDE_DELETED") != "1"
+
+# chat.is_filtered (macOS / iOS Messages): 0 inbox, 1 Filter Unknown Senders,
+# 2 Spam. The iPhone badge ignores 1 and 2; Blip used to count them. Opt-in
+# via --hide-spam / --hide-unknown (the Linux shim sets these from bridge.conf).
+_CHAT_COLS: set[str] | None = None
+
+
+def _chat_has_col(con, name: str) -> bool:
+    global _CHAT_COLS
+    if _CHAT_COLS is None:
+        _CHAT_COLS = {r[1] for r in con.execute("PRAGMA table_info(chat)")}
+    return name in _CHAT_COLS
+
+
+def filtered_chat_predicate(hide_spam: bool, hide_unknown: bool, has_is_filtered: bool) -> str:
+    """Boolean SQL over alias `c` (chat). Empty when there is nothing to hide.
+
+    LEFT JOIN chat: keep rows with no chat so a handle-only SMS still appears.
+    """
+    if not has_is_filtered:
+        return ""
+    skip: list[str] = []
+    if hide_unknown:
+        skip.append("1")
+    if hide_spam:
+        skip.append("2")
+    if not skip:
+        return ""
+    return f"(c.ROWID IS NULL OR c.is_filtered NOT IN ({', '.join(skip)}))"
+
+
+def normalize_block_id(raw: str) -> str:
+    """Canonical key for comparing a chat_identifier / handle against Apple's
+    Blocked Contacts list (com.apple.cmfsyncagent.plist).
+
+    Strips Messages' trailing '(filtered)' suffix, lowercases emails, aligns
+    10-digit US/NANP numbers with +1 E.164, and keeps short codes exact so a
+    5-digit short code never collides with a full number."""
+    s = re.sub(r"\(filtered\)$", "", (raw or "").strip(), flags=re.I).strip()
+    if not s:
+        return ""
+    if "@" in s:
+        return s.lower()
+    digits = "".join(c for c in s if c.isdigit())
+    if not digits:
+        return s.lower()
+    if s.startswith("+"):
+        return "+" + digits
+    if len(digits) == 10:
+        return "+1" + digits
+    if len(digits) == 11 and digits.startswith("1"):
+        return "+" + digits
+    return digits
+
+
+def blocked_ids(data) -> set[str] | None:
+    """Normalized identifiers in Apple's Blocked Contacts plist
+    (com.apple.cmfsyncagent.plist).
+
+    Returns None when the plist shape is unrecognized (fail closed for write
+    verification in imsg-read; imsg treats None as empty so a corrupt plist
+    never breaks polling). Missing top-level key means nobody is blocked."""
+    if not isinstance(data, dict):
+        return None
+    top = data.get("__kCMFBlockListStoreTopLevelKey")
+    if top is None:
+        return set()
+    if not isinstance(top, dict):
+        return None
+    items = top.get("__kCMFBlockListStoreArrayKey", [])
+    if not isinstance(items, list):
+        return None
+    out: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        for key in ("__kCMFItemPhoneNumberUnformattedKey", "__kCMFItemEmailUnformattedKey"):
+            val = item.get(key)
+            if isinstance(val, str) and val.strip():
+                norm = normalize_block_id(val)
+                if norm:
+                    out.add(norm)
+    return out
+
+
+def blocked_list() -> set[str]:
+    """Current Apple Blocked Contacts set from disk, stat-cached so `imsg serve`
+    stays fast while picking up iPhone/Mac block changes on the next poll."""
+    sig_parts: list[tuple[str, int, int, int]] = []
+    existing: list[str] = []
+    for path in CMF_BLOCKLIST_PATHS:
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        sig_parts.append((path, st.st_ino, st.st_mtime_ns, st.st_size))
+        existing.append(path)
+    if not existing:
+        return set()
+    sig = tuple(sig_parts)
+    cached = _CMF_BLOCK_CACHE.get(sig)
+    if cached is not None:
+        return cached
+    out: set[str] = set()
+    had_error = False
+    for path in existing:
+        try:
+            with open(path, "rb") as f:
+                ids = blocked_ids(plistlib.load(f))
+        except (OSError, plistlib.InvalidFileException, ValueError, TypeError):
+            had_error = True
+            continue
+        if ids is None:
+            had_error = True
+            continue
+        if ids:
+            out |= ids
+    if not had_error:
+        _CMF_BLOCK_CACHE.clear()
+        _CMF_BLOCK_CACHE[sig] = out
+    return out
+
+
+def blocked_chat_predicate(con, include_blocked: bool = False, *, has_handle: bool = False) -> str:
+    """Boolean SQL over alias `c` (chat) hiding Apple-blocked 1:1 conversations
+    and `chat.is_blackholed = 1` rows. Empty when disabled or nothing applies."""
+    if con is None or include_blocked or os.environ.get("IMSG_INCLUDE_BLOCKED") == "1":
+        return ""
+    try:
+        cols = {r[1] for r in con.execute("PRAGMA table_info(chat)")}
+    except Exception:
+        return ""
+    parts: list[str] = []
+    if "is_blackholed" in cols:
+        parts.append("(c.ROWID IS NULL OR COALESCE(c.is_blackholed, 0) = 0)")
+    blocked = blocked_list()
+    if blocked:
+        blocked_cids: set[str] = set()
+        try:
+            clusters = _group_cluster_map(con)
+            if clusters:
+                # Expand blocked DM clusters: if any alias in a DM cluster is
+                # blocked, every alias in that DM cluster is blocked too.
+                # Group rows (style=43) are never hidden by an individual block.
+                by_canon: dict[str, list[str]] = {}
+                for cid, canon in clusters.items():
+                    by_canon.setdefault(canon, []).append(cid)
+                for canon, members in by_canon.items():
+                    all_ids = [canon, *members]
+                    if any(normalize_block_id(cid) in blocked for cid in all_ids):
+                        blocked_cids.update(all_ids)
+        except Exception:
+            pass
+
+        def _is_blocked(cid, style) -> int:
+            if style == 43 or not cid:
+                return 0
+            s = str(cid)
+            if s in blocked_cids:
+                return 1
+            return 1 if normalize_block_id(s) in blocked else 0
+
+        con.create_function("blip_is_blocked", 2, _is_blocked)
+        style_expr = "c.style" if "style" in cols else "0"
+        if has_handle:
+            parts.append(
+                f"blip_is_blocked(COALESCE(c.chat_identifier, h.id), "
+                f"CASE WHEN c.ROWID IS NULL THEN 0 ELSE {style_expr} END) = 0"
+            )
+        else:
+            parts.append(f"(c.ROWID IS NULL OR blip_is_blocked(c.chat_identifier, {style_expr}) = 0)")
+    return " AND ".join(parts)
+
+
+def chat_filter_predicate(con, args, *, has_handle: bool = False) -> str:
+    parts = [
+        filtered_chat_predicate(
+            bool(getattr(args, "hide_spam", False)),
+            bool(getattr(args, "hide_unknown", False)),
+            _chat_has_col(con, "is_filtered"),
+        ),
+        blocked_chat_predicate(
+            con,
+            bool(getattr(args, "include_blocked", False)),
+            has_handle=has_handle,
+        ),
+    ]
+    return " AND ".join(p for p in parts if p)
+
+
+def chat_filter_sql(con, args, *, already_where: bool, has_handle: bool = False) -> str:
+    pred = chat_filter_predicate(con, args, has_handle=has_handle)
+    if not pred:
+        return ""
+    return (" AND " if already_where else " WHERE ") + pred
+
+
+
+def message_src(has_recently_deleted: bool) -> str:
+    where = ["item_type = 0"]
+    if HIDE_DELETED and has_recently_deleted:
+        where.append("ROWID NOT IN (SELECT message_id FROM chat_recoverable_message_join)")
+    return f"(SELECT * FROM message WHERE {' AND '.join(where)})"
+
+
+MESSAGE_SRC = message_src(has_recently_deleted=True)
+
+# Send Later (macOS 15+): the row is written the moment you schedule it, dated
+# at the FUTURE send time. schedule_type 2 = Send Later; schedule_state 2 =
+# still waiting, 3 = sent (observed on macOS 27, 2026-09-16). A waiting
+# row is not a sent message: it must not become a conversation's newest
+# message, and a client must not take a read mark from its future date.
+def _is_pending_schedule(schedule_type, schedule_state) -> bool:
+    return schedule_type == 2 and schedule_state == 2
+
+
+def pending_schedule_sql(con, alias: str = "m") -> str:
+    if not _has_col(con, "schedule_type"):
+        return "(0 = 1)"   # never a bare integer: ORDER BY reads that as a column index
+    return f"({alias}.schedule_type = 2 AND {alias}.schedule_state = 2)"
+
+
+_BASE_SELECT_CACHE: str | None = None
+
+
+def base_select(con) -> str:
+    """Column list adapts to the schema: date_edited/date_retracted arrived in
+    macOS 13, associated_message_emoji in 14 — older DBs must still query."""
+    global _BASE_SELECT_CACHE
+    if _BASE_SELECT_CACHE is None:
+        edit_cols = (
+            "m.date_edited, m.date_retracted, m.message_summary_info,"
+            if _has_col(con, "date_edited")
+            else "0 AS date_edited, 0 AS date_retracted, NULL AS message_summary_info,"
+        )
+        sched_cols = (
+            "m.schedule_type, m.schedule_state,"
+            if _has_col(con, "schedule_type")
+            else "0 AS schedule_type, 0 AS schedule_state,"
+        )
+        last_read_col = (
+            "c.last_read_message_timestamp"
+            if _chat_has_col(con, "last_read_message_timestamp")
+            else "NULL AS last_read_message_timestamp"
+        )
+        _BASE_SELECT_CACHE = f"""
+            SELECT m.ROWID, m.date, m.is_from_me, m.text, m.attributedBody,
+                   m.service, h.id AS handle, c.chat_identifier, c.room_name,
+                   m.guid, m.date_read, m.is_delivered, m.is_read, m.error, {edit_cols} {sched_cols}
+                   m.associated_message_type AS assoc_type,
+                   m.associated_message_guid AS assoc_guid,
+                   m.thread_originator_guid AS orig_guid,
+                   m.thread_originator_part AS orig_part,
+                   m.expressive_send_style_id AS style_id,
+                   m.is_audio_message,
+                   m.balloon_bundle_id, m.payload_data,
+                   {last_read_col}
+            FROM {MESSAGE_SRC} m
+            LEFT JOIN handle h ON h.ROWID = m.handle_id
+            LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+            LEFT JOIN chat c ON c.ROWID = cmj.chat_id
+        """
+    return _BASE_SELECT_CACHE
+
+
+def cmd_recent(con, args):
+    rows = con.execute(
+        base_select(con) + chat_filter_sql(con, args, already_where=False, has_handle=True)
+        + " ORDER BY m.date DESC LIMIT ?", (args.n,)
+    ).fetchall()
+    render(reversed(rows) if args.chrono else rows, args.json,
+           with_names=not args.no_names, con=con, rich=args.rich)
+
+
+def cmd_from(con, args):
+    rows = con.execute(
+        base_select(con)
+        + " WHERE h.id LIKE ? ORDER BY m.date DESC LIMIT ?",
+        (f"%{args.handle}%", args.n),
+    ).fetchall()
+    render(reversed(rows) if args.chrono else rows, args.json,
+           with_names=not args.no_names, con=con, rich=args.rich)
+
+
+def cmd_thread(con, args):
+    if args.chat:
+        # Exact chat_identifier match — the ONLY way to load a group (its
+        # 32-hex / chat<digits> id never matches a handle LIKE), and exact
+        # for DMs too. Clients previously scanned `recent 1500` and filtered,
+        # which both cost more and missed anything older than the window.
+        # `imsg thread --chat <id> 40`: the count lands in the (unused)
+        # handle slot, so accept it from either positional.
+        n = int(args.handle) if str(args.handle).isdigit() else args.n
+        # A re-keyed group's history is split across chat rows; load them all
+        # so opening the conversation shows everything Messages shows.
+        clusters = _group_cluster_map(con)
+        canon = clusters.get(args.chat, args.chat)
+        ids = sorted({c for c, k in clusters.items() if k == canon} | {args.chat, canon})
+        placeholders = ",".join("?" for _ in ids)
+        blk = blocked_chat_predicate(con, bool(getattr(args, "include_blocked", False)), has_handle=True)
+        blk_sql = f" AND {blk}" if blk else ""
+        rows = con.execute(
+            base_select(con)
+            + f" WHERE c.chat_identifier IN ({placeholders}){blk_sql} ORDER BY m.date DESC LIMIT ?",
+            (*ids, n),
+        ).fetchall()
+        render(reversed(rows), args.json,
+               with_names=not args.no_names, con=con, rich=args.rich)
+        return
+    if not args.handle:
+        sys.exit("error: pass a handle, or --chat <chat_identifier>")
+    blk = blocked_chat_predicate(con, bool(getattr(args, "include_blocked", False)), has_handle=True)
+    blk_sql = f" AND {blk}" if blk else ""
+    rows = con.execute(
+        base_select(con)
+        + f" WHERE h.id LIKE ?{blk_sql} ORDER BY m.date DESC LIMIT ?",
+        (f"%{args.handle}%", args.n),
+    ).fetchall()
+    render(reversed(rows), args.json,
+           with_names=not args.no_names, con=con, rich=args.rich)
+
+
+def _search_needles(query: str) -> list[str]:
+    """Case variants to scan inside attributedBody.
+    instr() on a BLOB is byte-exact; LIKE on m.text is already ASCII
+    case-insensitive. Newer messages often have NULL text and only a
+    UTF-8 needle inside the typedstream, so a lowercase query would miss
+    a body that starts with a capital letter."""
+    q = query or ""
+    out: list[str] = []
+    seen: set[str] = set()
+    for v in (q, q.lower(), q.upper(), q[:1].upper() + q[1:].lower() if q else ""):
+        if v and v not in seen:
+            seen.add(v)
+            out.append(v)
+    return out
+
+
+def cmd_search(con, args):
+    if getattr(args, "stdin", False):
+        # `search --stdin N`: the positional slot holds N, the query is on stdin.
+        if args.query and args.query.isdigit():
+            args.n = int(args.query)
+        args.query = sys.stdin.read().strip()
+    if not args.query:
+        sys.exit("error: empty query")
+    chat_sql = ""
+    chat_params: tuple = ()
+    if getattr(args, "chat", ""):
+        clusters = _group_cluster_map(con)
+        canon = clusters.get(args.chat, args.chat)
+        ids = sorted({c for c, k in clusters.items() if k == canon} | {args.chat, canon})
+        placeholders = ",".join("?" for _ in ids)
+        chat_sql = f" AND c.chat_identifier IN ({placeholders})"
+        chat_params = tuple(ids)
+    # text column is null for newer messages; also scan attributedBody as bytes
+    needles = _search_needles(args.query)
+    blob_or = " OR ".join("instr(m.attributedBody, CAST(? AS BLOB)) > 0" for _ in needles)
+    rows = con.execute(
+        base_select(con)
+        + f"""
+        WHERE (m.text LIKE ?
+           OR (m.attributedBody IS NOT NULL AND ({blob_or})))
+        """
+        + chat_sql
+        + chat_filter_sql(con, args, already_where=True, has_handle=True)
+        + " ORDER BY m.date DESC LIMIT ?",
+        (f"%{args.query}%", *needles, *chat_params, args.n),
+    ).fetchall()
+    render(reversed(rows) if args.chrono else rows, args.json,
+           with_names=not args.no_names, con=con, rich=args.rich)
+
+
+def cmd_contacts(con, args):
+    rows = con.execute(
+        """
+        SELECT h.id AS handle, h.service, COUNT(m.ROWID) AS n,
+               MAX(m.date) AS last_date
+        FROM handle h LEFT JOIN message m ON m.handle_id = h.ROWID
+        GROUP BY h.id, h.service
+        HAVING n > 0
+        ORDER BY last_date DESC
+        LIMIT ?""",
+        (args.n,),
+    ).fetchall()
+    if args.json:
+        print(
+            json.dumps(
+                [
+                    {"handle": r["handle"], "service": r["service"],
+                     "messages": r["n"], "last": fmt_ts(r["last_date"])}
+                    for r in rows
+                ],
+                indent=2,
+            )
+        )
+        return
+    for r in rows:
+        nm = name_for(r["handle"]) if not args.no_names else None
+        suffix = f"  ({nm})" if nm else ""
+        print(f"{fmt_ts_local(r['last_date'])}  {r['n']:>6}  {r['service']:>8}  {r['handle']}{suffix}")
+
+
+# The oldest and newest offsets from 2001-01-01 (a binary plist's epoch) that
+# datetime can hold, in seconds.
+_BPLIST_OLDEST = (dt.datetime.min - dt.datetime(2001, 1, 1)).total_seconds()
+_BPLIST_NEWEST = (dt.datetime.max - dt.datetime(2001, 1, 1)).total_seconds() - 1.0
+
+
+def _clamp_bplist_dates(blob: bytes) -> bytes | None:
+    """Foundation writes "no date" as year 1 (NSDate.distantPast, 63114076800
+    s before 2001), two days earlier than datetime.min. plistlib raises
+    OverflowError on it and the whole dictionary is lost: on macOS 27 a chat's
+    `upiExpiryDate` did that to 85 of 1542 chat rows (#132). A binary plist
+    date is always 0x33 plus an 8-byte float, so the out-of-range ones can be
+    rewritten in place without moving any offset. Returns None when `blob` is
+    not a well-formed bplist00 or holds no such date."""
+    try:
+        if len(blob) < 40 or blob[:8] != b"bplist00":
+            return None
+        off_size, _ref, count, _top, table = struct.unpack(">6xBBQQQ", blob[-32:])
+        end = len(blob) - 32
+        if off_size not in (1, 2, 4, 8) or table + count * off_size > end:
+            return None
+        out = bytearray(blob)
+        changed = False
+        for i in range(count):
+            at = int.from_bytes(blob[table + i * off_size:table + (i + 1) * off_size], "big")
+            if at + 9 > end or blob[at] != 0x33:
+                continue
+            secs = struct.unpack(">d", blob[at + 1:at + 9])[0]
+            if not _BPLIST_OLDEST <= secs <= _BPLIST_NEWEST:      # NaN fails both
+                out[at + 1:at + 9] = struct.pack(">d", _BPLIST_NEWEST if secs > 0 else _BPLIST_OLDEST)
+                changed = True
+        return bytes(out) if changed else None
+    except (struct.error, ValueError, OverflowError):
+        return None
+
+
+def _loads_chat_properties(blob):
+    """plistlib.loads for a chat.properties blob, tolerant of dates datetime
+    cannot represent. Raises what plistlib raises when the blob is not a plist."""
+    try:
+        return plistlib.loads(blob)
+    except (plistlib.InvalidFileException, ValueError, TypeError, OSError):
+        fixed = _clamp_bplist_dates(bytes(blob))
+        if fixed is None:
+            raise
+        return plistlib.loads(fixed)
+
+
+def alerts_flag(blob) -> bool | None:
+    """Hide Alerts is chat.properties.ignoreAlertsFlag. A chat Messages never
+    configured has no properties at all, which is "alerts on". None means the
+    blob is there but is not a plist dictionary: unknown, never "off"."""
+    if not blob:
+        return False
+    try:
+        props = _loads_chat_properties(blob)
+    except (plistlib.InvalidFileException, ValueError, TypeError, OSError):
+        return None
+    return bool(props.get("ignoreAlertsFlag")) if isinstance(props, dict) else None
+
+
+def dnd_ids(data) -> set[str] | None:
+    """Identifiers muted in Messages' DND list, from the plist's top level.
+
+    macOS 27 stores Hide Alerts here and NOT in chat.properties: Hide Alerts
+    on a 27.0.1 Mac added `CKDNDListKey = {"<handle>": 64092211200.0}` (an
+    expiry in seconds since 2001; that one is Foundation's distantFuture) and
+    left ignoreAlertsFlag absent, so every 27 mute read as "alerts on" (#132).
+    An expiry in the past is alerts on again. None for a layout this does not
+    know: unknown, never "nobody is muted"."""
+    if not isinstance(data, dict):
+        return None
+    entries = data.get("CKDNDListKey", {})
+    if not isinstance(entries, dict):
+        return None
+    now = dt.datetime.now(dt.timezone.utc).timestamp() - APPLE_EPOCH
+    out = set()
+    for key, until in entries.items():
+        if isinstance(until, dt.datetime):
+            until = until.replace(tzinfo=until.tzinfo or dt.timezone.utc).timestamp() - APPLE_EPOCH
+        if isinstance(until, bool) or not isinstance(until, (int, float)):
+            return None
+        if isinstance(key, str) and key and until > now:
+            out.add(key)
+    return out
+
+
+def dnd_list() -> set[str] | None:
+    """The DND list as the plist file on disk has it. A Mac that never muted
+    anything has no file, which is nobody muted. cfprefsd writes the file a
+    few seconds after the change, which is fine for the chat list; imsg-read
+    verifies a write through `defaults` instead."""
+    out = set()
+    for path in DND_LIST_PATHS:
+        try:
+            with open(path, "rb") as f:
+                ids = dnd_ids(plistlib.load(f))
+        except FileNotFoundError:
+            continue
+        except (OSError, plistlib.InvalidFileException, ValueError, TypeError):
+            return None
+        if ids is None:
+            return None
+        out |= ids
+    return out
+
+
+def muted_conversations(con, clusters: dict) -> set[str]:
+    """Canonical chat ids whose conversation has Hide Alerts on ANY of its rows.
+
+    A merged DM (phone + email) and a re-keyed group keep several chat rows,
+    and the flag lands on whichever row Messages had selected. imsg-read
+    verifies Hide/Show Alerts over the same cluster, so the list and the
+    write agree on what "muted" means. Every row is read, not the sidebar
+    LIMIT, so a quiet alias still counts. Before macOS 27 the flag is in
+    chat.properties; from 27 it is the DND list, keyed by the identifier
+    itself (dnd_ids). Both are read, so either Mac reports its mutes."""
+    out = {clusters.get(cid, cid) for cid in (dnd_list() or ())}
+    if "properties" not in {row[1] for row in con.execute("PRAGMA table_info(chat)")}:
+        return out
+    for cid, blob in con.execute("SELECT chat_identifier, properties FROM chat"):
+        if cid and alerts_flag(blob) is True:
+            out.add(clusters.get(cid, cid))
+    return out
+
+
+def conversation_window(rows, limit, read_rows):
+    unread_ids = {cid for r in read_rows if r["unread"] > 0
+                  for cid in [r["chat"], *r.get("aliases", [])]}
+    return [r for i, r in enumerate(rows)
+            if i < max(0, limit) or r["chat_identifier"] in unread_ids]
+
+
+def cmd_chats(con, args):
+    # Every conversation, newest activity first — the COMPLETE list a client
+    # should build its sidebar from (deriving it from a window of recent
+    # messages loses every quiet conversation). JSON rows carry a preview of
+    # the latest visible message so the list needs no second query.
+    # original_group_id is absent on older chat.db schemas; probe once.
+    chat_cols = {row[1] for row in con.execute("PRAGMA table_info(chat)")}
+    orig_col = "c.original_group_id" if "original_group_id" in chat_cols else "NULL"
+    filt = chat_filter_sql(con, args, already_where=False)
+    pending = pending_schedule_sql(con)
+    rows = con.execute(
+        f"""
+        SELECT c.ROWID AS cid, c.chat_identifier, c.guid, c.group_id,
+               {orig_col} AS original_group_id, c.display_name, c.room_name, c.style,
+               c.service_name,
+               COALESCE(MAX(CASE WHEN {pending} THEN NULL ELSE m.date END), MAX(m.date)) AS last_date,
+               COUNT(m.ROWID) AS n
+        FROM chat c
+        LEFT JOIN chat_message_join cmj ON cmj.chat_id = c.ROWID
+        LEFT JOIN {MESSAGE_SRC} m ON m.ROWID = cmj.message_id
+        {filt}
+        GROUP BY c.ROWID
+        HAVING n > 0
+        ORDER BY last_date DESC"""
+    ).fetchall()
+    # Metadata selection is cheap; only selected rows resolve names/previews.
+    # A quiet unread must not disappear behind the normal sidebar row limit.
+    try:
+        unread_rows = read_state(con, chat_filter_predicate(con, args), include_deleted=not HIDE_DELETED)
+    except sqlite3.OperationalError:
+        unread_rows = []  # legacy/minimal schemas retain the bounded list
+    rows = conversation_window(rows, args.n, unread_rows)
+    if args.json:
+        pin_ids = expand_pins_via_lookup(con, pinned_chat_identifiers())
+        # One entry per CONVERSATION: a group re-keyed by Messages leaves
+        # several chat rows and used to list once per row. A merged DM
+        # (phone + email sharing group_id) is the same shape.
+        clusters = _group_cluster_map(con)
+        pin_candidates = _cluster_pin_candidates(con, clusters)
+        muted = muted_conversations(con, clusters)
+        # If a conversation's newest alias was filtered out (e.g. spam/unknown
+        # filter), promote the newest surviving row in that cluster rather than
+        # dropping the surviving inbox conversation entirely.
+        surviving_ids = {r["chat_identifier"] for r in rows}
+        effective_canon: dict[str, str] = {}
+        for r in rows:
+            cid = r["chat_identifier"]
+            raw_canon = clusters.get(cid, cid)
+            if raw_canon in surviving_ids:
+                effective_canon[raw_canon] = raw_canon
+            elif raw_canon not in effective_canon:
+                effective_canon[raw_canon] = cid
+
+        merged_counts: dict = {}
+        pin_orders: dict[str, int] = {}
+        for r in rows:
+            chat_id = r["chat_identifier"]
+            raw_canon = clusters.get(chat_id, chat_id)
+            canon = effective_canon.get(raw_canon, raw_canon)
+            merged_counts[canon] = merged_counts.get(canon, 0) + r["n"]
+            order = pin_order_for(pin_ids, chat_id, r["guid"],
+                                  r["group_id"], r["original_group_id"],
+                                  *pin_candidates.get(chat_id, ()))
+            if order is not None and (canon not in pin_orders or order < pin_orders[canon]):
+                pin_orders[canon] = order
+
+        selected = []
+        seen_ids = set()
+        for r in rows:
+            chat_id = r["chat_identifier"]
+            if chat_id in seen_ids:
+                continue
+            seen_ids.add(chat_id)
+            raw_canon = clusters.get(chat_id)
+            canon = effective_canon.get(raw_canon, raw_canon) if raw_canon else None
+            if canon and canon != chat_id:
+                continue                 # an older row of a conversation listed under `canon`
+            selected.append(r)
+
+        latest = {}
+        # The newest visible message of each conversation. Ordering by an expression
+        # (pending first) forces a scan of the WHOLE chat for every one of the ~300
+        # rows: 140 ms of the 750 this call cost on the gateway. With the join index
+        # (chat_id, message_date, message_id) the newest non-pending row is the first
+        # one the walk meets. A NULL schedule is NOT pending (it sorted first before),
+        # hence IS NOT 1. A chat with nothing but waiting Send Later rows has no such
+        # row and falls through to the original query.
+        latest_cols = """m.ROWID AS mid, m.text, m.attributedBody, m.is_from_me, h.id AS handle,
+                           m.balloon_bundle_id, m.payload_data
+                    FROM chat_message_join cmj
+                    JOIN {src} m ON m.ROWID = cmj.message_id
+                    LEFT JOIN handle h ON h.ROWID = m.handle_id
+                    WHERE cmj.chat_id = ?"""
+        by_join_index = "message_date" in {c[1] for c in con.execute("PRAGMA table_info(chat_message_join)")}
+        for r in selected:
+            last = None
+            if by_join_index:
+                last = con.execute(
+                    "SELECT " + latest_cols.format(src=MESSAGE_SRC) +
+                    f" AND {pending} IS NOT 1 ORDER BY cmj.message_date DESC, cmj.message_id DESC LIMIT 1",
+                    (r["cid"],),
+                ).fetchone()
+            if last is None:
+                last = con.execute(
+                    "SELECT " + latest_cols.format(src=MESSAGE_SRC) +
+                    f" ORDER BY {pending} ASC, m.date DESC LIMIT 1",
+                    (r["cid"],),
+                ).fetchone()
+            if last:
+                latest[r["cid"]] = last
+
+        attachments = {}
+        for attachment in _chunked_in(
+            con,
+            f"""SELECT maj.message_id AS mid, a.transfer_name AS name, {attachment_mime_sql(con)} AS mime,
+                       {sticker_flag_sql(con)} AS is_sticker
+                 FROM message_attachment_join maj
+                 JOIN attachment a ON a.ROWID = maj.attachment_id
+                WHERE maj.message_id IN ({{marks}})
+                  AND COALESCE(a.transfer_name, '') NOT LIKE '%.pluginPayloadAttachment'
+                ORDER BY a.ROWID""",
+            [last["mid"] for last in latest.values()],
+        ):
+            attachments.setdefault(attachment["mid"], {
+                "name": attachment["name"] or "", "mime": attachment["mime"] or "",
+                **({"sticker": True} if attachment["is_sticker"] == 1 else {}),
+            })
+
+        participants = {}
+        for member in _chunked_in(
+            con,
+            """SELECT chj.chat_id AS cid, h.id AS handle
+                 FROM chat_handle_join chj JOIN handle h ON h.ROWID = chj.handle_id
+                WHERE chj.chat_id IN ({marks}) ORDER BY chj.chat_id, h.ROWID""",
+            [r["cid"] for r in selected if r["style"] == 43],
+        ):
+            if member["handle"]:
+                participants.setdefault(member["cid"], []).append(member["handle"])
+
+        wanted_names = []
+        for r in selected:
+            if r["chat_identifier"] not in pin_orders:
+                continue
+            if r["style"] == 43:
+                wanted_names.extend(participants.get(r["cid"], []))
+            else:
+                wanted_names.append(r["chat_identifier"])
+        contact_names = unified_names(wanted_names)
+
+        out = []
+        for r in selected:
+            chat_id = r["chat_identifier"]
+            last = latest.get(r["cid"])
+            raw_name = r["display_name"] or r["room_name"] or ""
+            explicit_name = raw_name if raw_name != chat_id else ""
+            pin_order = pin_orders.get(chat_id)
+            pin_name = ""
+            if pin_order is not None:
+                if r["style"] == 43:
+                    member_names = [
+                        contact_names.get(handle, {}).get("short") or name_for(handle) or handle
+                        for handle in participants.get(r["cid"], [])
+                    ]
+                    if len(member_names) == 2:
+                        generated_name = " & ".join(member_names)
+                    elif len(member_names) > 2:
+                        generated_name = ", ".join(member_names[:-1]) + " & " + member_names[-1]
+                    else:
+                        generated_name = member_names[0] if member_names else ""
+                    pin_name = explicit_name or generated_name
+                else:
+                    pin_name = contact_names.get(chat_id, {}).get("short") or ""
+
+            out.append({
+                "id": chat_id,
+                "name": explicit_name or None,
+                "service": r["service_name"],
+                "messages": merged_counts.get(chat_id, r["n"]),
+                "last": fmt_ts(r["last_date"]),
+                "last_text": message_text(last) if last else "",
+                "last_from_me": bool(last["is_from_me"]) if last else False,
+                "last_handle": (last["handle"] if last else None) or "",
+                "last_name": (None if args.no_names
+                              else _dm_name(last["handle"] if last else None, r["chat_identifier"])),
+                "last_attachment": attachments.get(last["mid"]) if last else None,
+                "pinned": pin_order is not None,
+                "pin_order": pin_order,
+                "pin_name": pin_name or None,
+                "muted": clusters.get(chat_id, chat_id) in muted,
+                # Other chat rows of this same conversation. A client must fold
+                # any thread carrying one of these onto this id.
+                "aliases": [c for c, k in clusters.items()
+                            if k == chat_id and c != chat_id][:15],
+            })
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+        return
+    for r in rows:
+        name = r["display_name"] or r["room_name"] or r["chat_identifier"]
+        print(f"{fmt_ts_local(r['last_date'])}  {r['n']:>5}  {r['service_name']:>8}  {name}")
+
+
+def cmd_groups(con, args):
+    """Group chats with the metadata a sender needs: the bare chat_identifier
+    that appears in message rows, the full GUID that AppleScript's `chat id`
+    requires (`any;+;<id>`), the display_name (empty for unnamed groups), and
+    the member handles. Sending to a group MUST use --chat-id <guid>; a group
+    message's `handle` is whichever member spoke last, and sending to that
+    silently DMs one person."""
+    rows = con.execute(
+        """
+        SELECT c.chat_identifier, c.guid,
+               -- display_name can be blanked by an iCloud re-sync; the latest
+               -- rename event (message.group_title) is the durable name.
+               COALESCE(NULLIF(c.display_name, ''),
+                        (SELECT m2.group_title
+                           FROM chat_message_join j2 JOIN message m2 ON m2.ROWID = j2.message_id
+                          WHERE j2.chat_id = c.ROWID AND m2.group_title IS NOT NULL
+                          ORDER BY m2.ROWID DESC LIMIT 1),
+                        '') AS display_name,
+               (SELECT GROUP_CONCAT(h.id, ',')
+                  FROM chat_handle_join chj JOIN handle h ON h.ROWID = chj.handle_id
+                 WHERE chj.chat_id = c.ROWID) AS participants,
+               (SELECT MAX(m.date)
+                  FROM chat_message_join cmj JOIN message m ON m.ROWID = cmj.message_id
+                 WHERE cmj.chat_id = c.ROWID) AS last_date
+        FROM chat c
+        WHERE c.style = 43
+        ORDER BY last_date DESC""",
+    ).fetchall()
+    # macOS keeps one `chat` row per service, so one conversation that moved
+    # from iMessage to SMS to RCS leaves several rows sharing a chat_identifier.
+    # The rows it no longer uses hold zero messages, and AppleScript cannot
+    # resolve one of those: `send ... to chat id "SMS;+;chat<digits>"`
+    # fails with -1728, "Can't get chat id". Callers key on chat_identifier and
+    # let the last row win, so an empty row can replace the live one.
+    # Rows arrive newest first and SQLite sorts a NULL last_date last, so the
+    # first row for an identifier is the live one. Keep it and drop the rest.
+    seen = set()
+    live = []
+    for r in rows:
+        if r["chat_identifier"] in seen:
+            continue
+        seen.add(r["chat_identifier"])
+        live.append(r)
+    rows = live[: args.n]
+    if args.json:
+        participant_lists = [
+            (r["participants"] or "").split(",") if r["participants"] else []
+            for r in rows
+        ]
+        contact_names = unified_names([
+            handle for members in participant_lists for handle in members
+        ]) if not args.no_names else {}
+        print(
+            json.dumps(
+                [
+                    {
+                        "chat": r["chat_identifier"],
+                        "guid": r["guid"],
+                        "name": r["display_name"] or "",
+                        "participants": participant_lists[index],
+                        "participant_names": {
+                            handle: (
+                                contact_names.get(handle, {}).get("name")
+                                or name_for(handle)
+                                or handle
+                            )
+                            for handle in participant_lists[index]
+                        } if not args.no_names else {},
+                        "participant_short_names": {
+                            handle: contact_names.get(handle, {}).get("short")
+                                or short_name_for(handle) or handle
+                            for handle in participant_lists[index]
+                        } if not args.no_names else {},
+                        "last": fmt_ts(r["last_date"]) if r["last_date"] else None,
+                    }
+                    for index, r in enumerate(rows)
+                ],
+                indent=2,
+            )
+        )
+        return
+    for r in rows:
+        members = ", ".join(
+            (name_for(h) if not args.no_names else None) or h
+            for h in ((r["participants"] or "").split(",") if r["participants"] else [])
+        )
+        name = r["display_name"] or members or r["chat_identifier"]
+        print(f"{fmt_ts_local(r['last_date']) if r['last_date'] else '':19}  {r['guid']}  {name}")
+
+
+ATTACHMENTS_ROOT = os.path.expanduser("~/Library/Messages/Attachments")
+# Stickers (Memoji, Genmoji, sticker packs) are attachment rows like any other,
+# but Messages files them here instead of under Attachments/.
+STICKER_ROOT = os.path.expanduser("~/Library/Messages/StickerCache")
+# Files Blip sent: imsg-send keeps them here because Messages may leave the
+# attachment row pointing at the (deleted) ~/Pictures/.blip-outbox staging path.
+OUTBOX_ROOT = os.path.expanduser("~/Pictures/.blip-outbox")
+SENT_ROOT = os.path.expanduser("~/.blip/sent")
+ATTACH_MAX_BYTES = 100 * 1024 * 1024  # hard ceiling, deliberately no flag
+
+
+def _in_message_store(path: str) -> bool:
+    """`path`, symlinks resolved, sits under a directory message media lives in.
+    commonpath, not startswith: a sibling sharing the name prefix is outside."""
+    path = os.path.realpath(path)
+    roots = (ATTACHMENTS_ROOT, STICKER_ROOT, SENT_ROOT)
+    return any(os.path.commonpath([path, r]) == r for r in map(os.path.realpath, roots))
+
+
+def _sniff_image(head: bytes) -> str:
+    if head[:2] == b"\xff\xd8":
+        return "jpeg"
+    if head[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        return "heic"
+    return ""
+
+
+# Recomputed per request one-shot, which cost nothing because the process
+# ended anyway. On the serve channel a request is not the end of the world, so
+# both memoise against the thing they actually derive from — never against
+# chat.db's mtime, which changes on every message and would cache nothing
+# during exactly the busy minute you care about.
+_CLUSTER_CACHE: tuple | None = None
+_PINS_CACHE: tuple | None = None
+
+
+def _chat_table_generation(con) -> tuple:
+    """Fingerprint of everything _group_cluster_map_uncached reads.
+
+    The cluster key is (name, sorted member handles) for groups and group_id
+    for merged DMs, and the canonical alias is the row with the newest message.
+    So the fingerprint covers the chat rows' identity, style, group_id and
+    display_name; the membership joins with the handles they name; the newest
+    message (a new message can move the canonical alias, and a rename message
+    supplies a blank group's name); and Recently Deleted, whose moves change a
+    chat's newest VISIBLE message without adding a row. (count, max ROWID) of
+    the chat table alone kept a cluster cached after a group_id update.
+
+    Every query reads committed WAL pages (mode=ro, not immutable), so a change
+    Messages has not checkpointed yet still moves the fingerprint. It moves on
+    every new message, which is the price of an exact canonical alias: a poll
+    with nothing new still hits the cache, the first request after a message
+    recomputes once, and the rest of that burst hit again.
+    """
+    h = hashlib.blake2b(digest_size=16)
+    for sql in (
+        "SELECT ROWID, chat_identifier, style, group_id, display_name FROM chat ORDER BY ROWID",
+        "SELECT j.chat_id, h.id FROM chat_handle_join j JOIN handle h ON h.ROWID = j.handle_id "
+        "ORDER BY j.chat_id, h.id",
+    ):
+        for row in con.execute(sql):
+            h.update(repr(tuple(row)).encode("utf-8", "surrogatepass"))
+            h.update(b"\x00")
+        h.update(b"\x01")
+    newest = con.execute("SELECT COALESCE(MAX(ROWID), 0) FROM message").fetchone()[0]
+    if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                   "AND name='chat_recoverable_message_join'").fetchone():
+        # A deletion moves the row here; its (count, sum, max) moves with it.
+        deleted = tuple(con.execute(
+            "SELECT COUNT(*), COALESCE(SUM(message_id), 0), COALESCE(MAX(message_id), 0) "
+            "FROM chat_recoverable_message_join").fetchone())
+    else:
+        # macOS 12 and earlier delete the join row outright: count those.
+        deleted = (con.execute("SELECT COUNT(*) FROM chat_message_join").fetchone()[0],)
+    return (h.hexdigest(), newest, deleted)
+
+
+def _file_generation(path: str) -> tuple:
+    """(inode, mtime, size) of a file, zeros when it is absent. The inode is
+    there because an atomic replace can land inside one mtime tick."""
+    try:
+        st = os.stat(path)
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (0, 0, 0)
+
+
+def _sqlite_generation(path: str) -> tuple:
+    """A SQLite file AND its write-ahead log. A commit lands in -wal and the
+    base file does not change until a checkpoint, so stat()ing the base alone
+    missed every edit made since the last one."""
+    return (_file_generation(path), _file_generation(path + "-wal"))
+
+
+def _pins_generation() -> tuple:
+    """Pins live in a plist Messages rewrites when you pin or unpin."""
+    return tuple(_file_generation(path) for path in PINNING_PLIST_PATHS)
+
+
+def _contacts_generation() -> tuple:
+    """Everything the Contacts index derives from, so an edit in Contacts.app
+    is seen by a channel that outlives it. One-shot runs rebuilt the index
+    every time and never needed this.
+
+    That is more than the address books: which sources count and in what order
+    comes from Accounts4.sqlite (ranks, child-delegate mirrors) and from each
+    book's record count, and a number saved without a country code takes the
+    Mac's region from the global preferences. Every SQLite file is fingerprinted
+    with its WAL, and nothing here opens a database — stat() only, per request.
+    """
+    books = tuple((p, _sqlite_generation(p)) for p in sorted(glob(_AB_GLOB)))
+    return (books, _sqlite_generation(_ACCOUNTS_DB), _file_generation(_GLOBAL_PREFS))
+
+
+def _group_cluster_map(con) -> dict:
+    """Memoised _group_cluster_map_uncached: ~21 ms a request, and the answer
+    only moves when a chat row appears or is re-keyed."""
+    global _CLUSTER_CACHE
+    gen = _chat_table_generation(con)
+    if _CLUSTER_CACHE is not None and _CLUSTER_CACHE[0] == gen:
+        return _CLUSTER_CACHE[1]
+    out = _group_cluster_map_uncached(con)
+    _CLUSTER_CACHE = (gen, out)
+    return out
+
+
+def _group_cluster_map_uncached(con) -> dict:
+    """chat_identifier -> canonical chat_identifier, for group rows that are
+    the SAME Messages conversation split across several chat rows.
+
+    Messages re-keys a group (a re-invite, an iCloud re-sync, a service move)
+    by writing a NEW chat row: same name, same members, new chat_identifier
+    and new group_id. Messages.app shows one conversation; a client that
+    lists chat rows shows two ("2x Sportsball!"). Apple's own pinning plist
+    agrees they are one — the pin's `o` alias points at the other row's
+    original_group_id.
+
+    Cluster key is (display_name, sorted member handles): both must match, so
+    two different conversations with the same people never collapse. The
+    canonical row is the one with the newest message (ties: highest ROWID),
+    because that is the row Messages is writing to now.
+
+    1:1 chats that Messages has merged (phone SMS + email iMessage) share a
+    `group_id` while keeping different chat_identifiers. Those are clustered
+    the same way, keyed by group_id, so the sidebar and `thread --chat`
+    agree with Messages.app.
+    """
+    # The same recovered name cmd_groups uses: a re-sync blanks display_name,
+    # and two NAMED groups with the same members then clustered as one (Astra
+    # C#1). Gated like the other optional columns so a minimal schema still works.
+    name_expr = ("COALESCE(NULLIF(c.display_name, ''), (SELECT m2.group_title "
+                 "FROM chat_message_join j2 JOIN message m2 ON m2.ROWID = j2.message_id "
+                 "WHERE j2.chat_id = c.ROWID AND m2.group_title IS NOT NULL "
+                 "ORDER BY m2.ROWID DESC LIMIT 1), '')"
+                 if _has_col(con, "group_title") else "COALESCE(c.display_name, '')")
+    rows = con.execute(
+        f"""
+        SELECT c.ROWID AS rid, c.chat_identifier AS cid,
+               {name_expr} AS nm,
+               (SELECT GROUP_CONCAT(h.id, ',')
+                  FROM (SELECT h.id FROM chat_handle_join j JOIN handle h ON h.ROWID = j.handle_id
+                         WHERE j.chat_id = c.ROWID ORDER BY h.id) h) AS parts,
+               (SELECT MAX(m.date) FROM chat_message_join j JOIN {MESSAGE_SRC} m ON m.ROWID = j.message_id
+                 WHERE j.chat_id = c.ROWID) AS last_date
+        FROM chat c WHERE c.style = 43"""
+    ).fetchall()
+    best: dict = {}
+    members: dict = {}
+    for r in rows:
+        key = (r["nm"], r["parts"] or "")
+        if not key[1]:
+            continue                     # no members resolved: never cluster
+        members.setdefault(key, []).append(r["cid"])
+        cur = best.get(key)
+        rank = (r["last_date"] or -1, r["rid"])
+        if cur is None or rank > cur[0]:
+            best[key] = (rank, r["cid"])
+    out: dict = {}
+    for key, ids in members.items():
+        if len(ids) < 2:
+            continue
+        canonical = best[key][1]
+        for cid in ids:
+            out[cid] = canonical
+    # DMs Messages has merged (phone + email, SMS + iMessage) share group_id
+    # across different chat_identifiers. style 43 stays on the name+members
+    # path above — never mix a group with a 1:1.
+    dms = con.execute(
+        f"""
+        SELECT c.ROWID AS rid, c.chat_identifier AS cid, c.group_id AS gid,
+               (SELECT MAX(m.date) FROM chat_message_join j JOIN {MESSAGE_SRC} m ON m.ROWID = j.message_id
+                 WHERE j.chat_id = c.ROWID) AS last_date
+        FROM chat c
+        WHERE c.style != 43 AND c.group_id IS NOT NULL AND TRIM(c.group_id) != ''
+        """
+    ).fetchall()
+    dm_best: dict = {}
+    dm_members: dict = {}
+    for r in dms:
+        if not r["cid"]:
+            continue
+        key = r["gid"]
+        dm_members.setdefault(key, []).append(r["cid"])
+        rank = (r["last_date"] or -1, r["rid"])
+        cur = dm_best.get(key)
+        if cur is None or rank > cur[0]:
+            dm_best[key] = (rank, r["cid"])
+    for key, ids in dm_members.items():
+        uniq = list(dict.fromkeys(ids))
+        if len(uniq) < 2:
+            continue
+        canonical = dm_best[key][1]
+        for cid in uniq:
+            out[cid] = canonical
+    return out
+
+
+def chat_cluster_ids(con, chat_identifier: str) -> tuple[str, ...]:
+    """Every chat_identifier Messages treats as the SAME conversation as this
+    one, the argument included.
+
+    A supported entry point, not a private helper: a client that scopes
+    anything to one conversation — a group photo here, a read push in Blip's
+    imsg-read — has to ask over the whole cluster, or a re-keyed group's
+    retired row and a merged 1:1's other handle answer for nothing. Renaming
+    it breaks an importer loudly at load time, which is the point.
+    """
+    clusters = _group_cluster_map(con)
+    canon = clusters.get(chat_identifier, chat_identifier)
+    return tuple(sorted({c for c, k in clusters.items() if k == canon} | {chat_identifier, canon}))
+
+
+_group_photo_chat_ids = chat_cluster_ids
+
+
+def _cluster_pin_candidates(con, clusters: dict) -> dict:
+    """canon chat_identifier -> identifiers Messages may have stored as a pin.
+
+    A re-keyed group's pin stays on a retired row's group_id. A merged DM is
+    pinned by whichever handle was tapped. Matching only the live row missed
+    both. Look at every chat row, not the sidebar LIMIT, so a quiet alias
+    still donates its ids.
+    """
+    chat_cols = {row[1] for row in con.execute("PRAGMA table_info(chat)")}
+    orig = "original_group_id" if "original_group_id" in chat_cols else "NULL"
+    rows = con.execute(
+        f"SELECT chat_identifier, guid, group_id, {orig} AS original_group_id FROM chat"
+    ).fetchall()
+    seen: dict = {}
+    for r in rows:
+        cid = r["chat_identifier"]
+        if not cid:
+            continue
+        canon = clusters.get(cid, cid)
+        bucket = seen.setdefault(canon, [])
+        have = set(bucket)
+        for v in (cid, r["guid"], r["group_id"], r["original_group_id"]):
+            if v and str(v).strip() and str(v) not in have:
+                have.add(str(v))
+                bucket.append(str(v))
+    return seen
+
+
+def _group_photo_path(con, chat_identifier: str) -> str:
+    """Newest group photo for a group chat, or "".
+
+    Messages stores a group's photo as an attachment whose filename ends in
+    `GroupPhotoImage` — there is no column on the chat row. Three traps, all
+    hit on a real Mac:
+
+    * The carrier message's `group_action_type` is NOT a constant. Photos set
+      up to 2025-04-16 carry 3, ones from 2025-04-18 on carry 1 (an OS-version
+      change, not a semantic one — no group here has any group-action event
+      AFTER its photo, so neither value means "removed"). Matching on the
+      filename instead of the action type is what makes both work.
+    * The carrier is an announcement (`item_type = 3`), not a normal message.
+      `MESSAGE_SRC` hides those rows so they never become empty unread bubbles, and
+      a JOIN through it therefore finds no photo even when Messages shows one.
+    * The photo can live on a SIBLING chat row. A re-keyed group has several
+      rows with different chat_identifiers AND different group_ids; Fred's
+      "Sportsball!" keeps its photo on the row Messages retired in Feb 2026.
+      So the search spans the whole cluster, not the row it was asked about.
+
+    `chat.properties.groupPhotoGuid` is a second index: it names the
+    attachment even when `filename` is NULL on the GroupPhotoImage row.
+    """
+    ids = _group_photo_chat_ids(con, chat_identifier)
+    placeholders = ",".join("?" for _ in ids)
+    row = con.execute(
+        f"""SELECT a.filename
+            FROM chat c
+            JOIN chat_message_join cmj ON cmj.chat_id = c.ROWID
+            JOIN message m ON m.ROWID = cmj.message_id
+            JOIN message_attachment_join maj ON maj.message_id = m.ROWID
+            JOIN attachment a ON a.ROWID = maj.attachment_id
+            WHERE (a.filename LIKE '%GroupPhotoImage'
+                   OR a.transfer_name LIKE '%GroupPhotoImage')
+              AND a.filename IS NOT NULL
+              AND c.chat_identifier IN ({placeholders})
+            ORDER BY m.date DESC LIMIT 1""",
+        ids,
+    ).fetchone()
+    if row and row["filename"]:
+        return os.path.expanduser(row["filename"])
+    for r in con.execute(
+        f"SELECT properties FROM chat WHERE chat_identifier IN ({placeholders}) AND properties IS NOT NULL",
+        ids,
+    ):
+        try:
+            blob = _loads_chat_properties(r["properties"])
+        except (plistlib.InvalidFileException, ValueError, TypeError, OSError):
+            continue
+        guid = blob.get("groupPhotoGuid") if isinstance(blob, dict) else None
+        if not isinstance(guid, str) or not guid:
+            continue
+        hit = con.execute(
+            "SELECT filename FROM attachment WHERE filename IS NOT NULL AND (guid = ? OR original_guid = ?) LIMIT 1",
+            (guid, guid),
+        ).fetchone()
+        if hit and hit["filename"]:
+            return os.path.expanduser(hit["filename"])
+    return ""
+
+
+GROUP_PHOTO_MAX_DIM = 512  # avatars are drawn ~40–80 px; Linux also caps at 2 MB
+
+
+def _stream_group_photo(con, chat_identifier: str) -> None:
+    """`imsg avatar --chat <id>`: the group's own photo as JPEG bytes.
+    Same hardening as `attachment`: id shape checked, path confined to the
+    Messages store (commonpath), regular file, size ceiling. Always resampled
+    through sips to JPEG at GROUP_PHOTO_MAX_DIM so a multi-megabyte PNG still
+    fits the Linux avatar cache. Exit 1 when the group has none."""
+    import stat as stat_mod
+    import subprocess
+    import tempfile
+    if not re.fullmatch(r"[0-9a-fA-F]{32}|chat[0-9]{1,20}", chat_identifier):
+        sys.exit("error: bad group id")
+    raw = _group_photo_path(con, chat_identifier)
+    if not raw:
+        sys.exit(1)
+    path = os.path.realpath(raw)
+    root = os.path.realpath(ATTACHMENTS_ROOT)
+    if os.path.commonpath([path, root]) != root:
+        sys.exit("error: group photo path escapes the Messages store")
+    try:
+        st = os.lstat(path)
+    except OSError:
+        sys.exit(1)
+    if not stat_mod.S_ISREG(st.st_mode) or st.st_size > ATTACH_MAX_BYTES:
+        sys.exit(1)
+    fd_t, tmp = tempfile.mkstemp(suffix=".jpg")
+    os.close(fd_t)
+    try:
+        try:
+            r = subprocess.run(
+                ["sips", "-Z", str(GROUP_PHOTO_MAX_DIM), "-s", "format", "jpeg", path, "--out", tmp],
+                capture_output=True, timeout=60,
+            )
+        except subprocess.TimeoutExpired:
+            sys.exit("error: sips conversion timed out")
+        if r.returncode != 0:
+            sys.exit(1)
+        with open(tmp, "rb") as f:
+            data = f.read(ATTACH_MAX_BYTES + 1)
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+    if not data or len(data) > ATTACH_MAX_BYTES:
+        sys.exit(1)
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+
+
+# JPEG, PNG, GIF. Qt renders all three, and all three turn up in AddressBook.
+_IMAGE_MAGIC = (b"\xff\xd8", b"\x89PNG", b"GIF8")
+_AVATAR_MAX = 2 * 1024 * 1024
+
+
+def _unwrap_image(data: bytes) -> bytes:
+    """Image bytes from an AddressBook blob, or b"" if it is not an image.
+
+    Core Data tags an inline binary attribute with ONE leading byte, and on
+    every Mac we have looked at that byte is 0x01 — `01FFD8FF…`, `0189504E…`,
+    `01474946…`. The old check demanded that the blob START with the magic, so
+    every inline photo was thrown away and only external-storage records (the
+    0x02 form, handled below) ever produced a picture. Reported by @dreinecke
+    in #16, where NONE resolved; on the maintainer's Mac 333 of 346 thumbnails
+    were being discarded, which is why it looked like it worked.
+    """
+    if data[:1] == b"\x01" and data[1:5].startswith(_IMAGE_MAGIC):
+        data = data[1:]
+    return data if data.startswith(_IMAGE_MAGIC) else b""
+
+
+def _avatar_bytes(db_path: str, pk: int) -> bytes:
+    """Photo bytes for one AddressBook record, or b"". Tries the thumbnail,
+    then the full image. Either column may hold the bytes inline (optionally
+    behind a 0x01 Core Data tag byte) OR an external-storage reference
+    (\x02<UUID>\x00) naming a file under
+    <Source>/.AddressBook-v22_SUPPORT/_EXTERNAL_DATA/."""
+    try:
+        con2 = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        row = con2.execute(
+            "SELECT ZTHUMBNAILIMAGEDATA, ZIMAGEDATA FROM ZABCDRECORD WHERE Z_PK = ?", (pk,)
+        ).fetchone()
+        con2.close()
+    except sqlite3.DatabaseError:
+        return b""
+    ext_dir = os.path.realpath(os.path.join(os.path.dirname(db_path), ".AddressBook-v22_SUPPORT", "_EXTERNAL_DATA"))
+    for col in (row or ()):
+        data = bytes(col) if col is not None else b""
+        if not data:
+            continue
+        unwrapped = _unwrap_image(data)
+        if unwrapped:
+            data = unwrapped
+        else:
+            mref = re.search(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}",
+                             data.decode("latin-1"))
+            if not mref:
+                continue
+            fp = os.path.realpath(os.path.join(ext_dir, mref.group(0)))
+            if os.path.commonpath([fp, ext_dir]) != ext_dir:
+                continue
+            try:
+                with open(fp, "rb") as f:
+                    data = _unwrap_image(f.read(_AVATAR_MAX + 1))
+            except OSError:
+                continue
+        if data and len(data) <= _AVATAR_MAX:
+            return data
+    return b""
+
+
+def cmd_avatar(con, args):
+    """Stream a contact's photo (JPEG/PNG bytes) for one handle to stdout.
+    The same person usually exists in SEVERAL sources (iCloud, Exchange, On
+    My Mac) — those are candidates, not ambiguity; the first with a photo
+    wins. Two DIFFERENT records within one source sharing the key is
+    ambiguous → no photo (mirrors name_for). Exit 1 when nothing found."""
+    if getattr(args, "chat", ""):
+        _stream_group_photo(con, args.chat.strip())
+        return
+    handle = (args.handle or "").strip()
+    if not handle or len(handle) > 320:
+        sys.exit("error: bad handle")
+    for path, pk in _avatar_candidates(handle):
+        data = _avatar_bytes(path, pk)
+        if data:
+            sys.stdout.buffer.write(data)
+            sys.stdout.buffer.flush()
+            return
+    sys.exit(1)
+
+
+def _avatar_candidates(handle: str) -> list[tuple[str, int]]:
+    """(source db, record pk) per source that names this handle unambiguously,
+    nearest source first. The exact key decides when it hits; the region-aware
+    match only runs in a source with no exact hit — the rule name_for applies."""
+    want_email = "@" in handle
+    key = handle.lower() if want_email else _normalize_phone(handle)
+    if not key:
+        return []
+    parsed = None if want_email else _parse_phone(handle)
+    exact_cands: list[tuple[str, int]] = []
+    near_cands: list[tuple[str, int]] = []
+    exact_any = False                      # an exact card exists somewhere, even ambiguously
+    for path in _ab_sources():
+        try:
+            con2 = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            q = ("SELECT ZOWNER AS pk, ZADDRESS AS v FROM ZABCDEMAILADDRESS" if want_email
+                 else "SELECT ZOWNER AS pk, ZFULLNUMBER AS v FROM ZABCDPHONENUMBER")
+            exact: set[int] = set()
+            near: set[int] = set()
+            for pk, v in con2.execute(q):
+                if pk is None:
+                    continue
+                if want_email:
+                    if (v or "").strip().lower() == key:
+                        exact.add(pk)
+                elif _normalize_phone(v or "") == key:
+                    exact.add(pk)
+                elif parsed and (card := _parse_phone(v or "")) and _same_number(parsed, card):
+                    near.add(pk)
+            # Several records inside ONE source: ambiguous there — skip that
+            # source only — unless they are one person saved twice (_one_person).
+            exact_pks = _one_person(con2, exact)
+            near_pks = _one_person(con2, near)
+            con2.close()
+        except sqlite3.DatabaseError:
+            continue
+        if exact:
+            exact_any = True
+        if exact_pks:
+            exact_cands.extend((path, pk) for pk in exact_pks)
+        elif not exact and near_pks:
+            near_cands.extend((path, pk) for pk in near_pks)
+    # The exact key decides whenever ANY source has it — the rule name_for
+    # applies globally. Per-source `exact or near` let a nearer source's
+    # suffix card put its photo on a conversation named after another source's
+    # exact card (Astra #3). Suffix matches only when nothing is exact.
+    return exact_cands if exact_cands else ([] if exact_any else near_cands)
+
+
+def cmd_attachment(con, args):
+    """Stream one attachment's bytes to stdout, for a remote client to cache.
+
+    Hardening (the id comes from an untrusted client over ssh):
+    - decimal-only id;
+    - the attachment must join to a VISIBLE message (the Recently Deleted
+      filter applies — a deleted conversation's media must not be fetchable);
+    - the resolved file must live under ~/Library/Messages/Attachments
+      (commonpath, not string prefix), be a regular file opened O_NOFOLLOW,
+      and the DESCRIPTOR is streamed after fstat — no reopen-by-path window;
+    - hard 100 MB ceiling, checked on the fstat'd size and again while
+      streaming in case the file grows.
+    --jpeg converts image/* (HEIC in practice) through sips first so the
+    Linux side never needs an HEIC decoder. --max-dim N additionally resamples
+    to N pixels on the long edge: an inline preview is drawn at ~800 px, and a
+    full-resolution iPhone HEIC becomes a JPEG roughly HALF AGAIN AS BIG as the
+    source (5.07 MB HEIC → 7.80 MB JPEG, measured), which is how photos ended
+    up too large to auto-load. Clicking one still fetches it whole.
+    """
+    if not re.fullmatch(r"[0-9]{1,18}", args.id):
+        sys.exit("error: attachment id must be decimal digits")
+    sticker_column = sticker_flag_sql(con) + " = 1"
+    row = con.execute(
+        f"""SELECT a.filename, {attachment_mime_sql(con)} AS mime_type
+            FROM attachment a
+            JOIN message_attachment_join maj ON maj.attachment_id = a.ROWID
+            JOIN {MESSAGE_SRC} m ON m.ROWID = maj.message_id
+            WHERE a.ROWID = ? AND (a.transfer_name IS NOT NULL OR {sticker_column}
+                                   OR m.associated_message_type IN (1000, 2007))
+            LIMIT 1""",
+        (int(args.id),),
+    ).fetchone()
+    if not row:
+        sys.exit("error: no such visible attachment")
+    if not row["filename"]:
+        # The row is real but Messages in iCloud has not brought the bytes to
+        # this Mac (filename NULL, transfer_state 0): a headless gateway that
+        # syncs through CloudKit gets metadata first and media only when the
+        # Mac decides to pull it. Say so — "no such attachment" sent people
+        # hunting for a Blip bug.
+        sys.exit("error: attachment not downloaded on the Mac yet (Messages in iCloud)")
+
+    raw = os.path.expanduser(row["filename"])
+    outbox = os.path.realpath(OUTBOX_ROOT)
+    if os.path.commonpath([os.path.realpath(raw), outbox]) == outbox and not os.path.exists(raw):
+        raw = os.path.join(SENT_ROOT, os.path.relpath(os.path.realpath(raw), outbox))
+    path = os.path.realpath(raw)
+    if not _in_message_store(path):
+        sys.exit("error: attachment path escapes the Messages store")
+
+    # Ceiling applies to the SOURCE before any conversion — sips must not be
+    # fed an arbitrarily large input just because its output would shrink.
+    try:
+        if os.lstat(path).st_size > ATTACH_MAX_BYTES:
+            sys.exit(f"error: attachment exceeds {ATTACH_MAX_BYTES} bytes")
+    except OSError:
+        sys.exit("error: attachment file missing on disk")
+
+    src = path
+    tmp = None
+    image_format = "png" if getattr(args, "png", False) else "jpeg"
+    if (getattr(args, "jpeg", False) or getattr(args, "png", False)) and (row["mime_type"] or "").startswith("image/"):
+        import subprocess
+        import tempfile
+
+        fd_t, tmp = tempfile.mkstemp(suffix=".png" if image_format == "png" else ".jpg")
+        os.close(fd_t)
+        cmd = ["sips", "-s", "format", image_format]
+        if getattr(args, "max_dim", 0):
+            # -Z is "resample, longest edge, preserve aspect"; it never upscales.
+            cmd += ["-Z", str(int(args.max_dim))]
+            if image_format == "jpeg":
+                cmd += ["-s", "formatOptions", "80"]
+        cmd += [path, "--out", tmp]
+        try:
+            r = subprocess.run(cmd, capture_output=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            os.unlink(tmp)   # never leave a converted copy in $TMPDIR
+            sys.exit("error: sips conversion timed out")
+        if r.returncode != 0:
+            os.unlink(tmp)
+            sys.exit(f"error: sips conversion failed: {r.stderr.decode()[:200]}")
+        src = tmp
+
+    try:
+        fd = os.open(src, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            st = os.fstat(fd)
+            import stat as stat_mod
+
+            if not stat_mod.S_ISREG(st.st_mode):
+                sys.exit("error: not a regular file")
+            # Close the reopen-by-path window: the DESCRIPTOR we stream must
+            # be the same inode the validated path resolves to right now.
+            # (Residual: sips above reopens by path; the store is Apple-owned
+            # 0700, so parent-swap there requires owning the account anyway.)
+            st_now = os.stat(src)
+            if (st.st_dev, st.st_ino) != (st_now.st_dev, st_now.st_ino):
+                sys.exit("error: attachment changed identity mid-read")
+            if st.st_size > ATTACH_MAX_BYTES:
+                sys.exit(f"error: attachment exceeds {ATTACH_MAX_BYTES} bytes")
+            sent = 0
+            while True:
+                chunk = os.read(fd, 1 << 20)
+                if not chunk:
+                    break
+                sent += len(chunk)
+                if sent > ATTACH_MAX_BYTES:
+                    sys.exit("error: file grew past the ceiling mid-stream")
+                sys.stdout.buffer.write(chunk)
+            sys.stdout.buffer.flush()
+        finally:
+            os.close(fd)
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def cmd_read_state(con, args):
+    predicate = chat_filter_predicate(con, args)
+    rows = read_state(con, predicate, include_deleted=not HIDE_DELETED)
+    for row in rows:
+        row["oldest"] = fmt_ts(row["oldest"]) if row["oldest"] is not None else ""
+        row["latest"] = fmt_ts(row["latest"]) if row["latest"] is not None else ""
+    print(json.dumps({"version": 1, "chats": rows}))
+
+
+def gui_session_alive():
+    """True when this user has a graphical login session on the Mac, False when not, None when
+    it could not be told.
+
+    A send goes through Messages, and Launch Services can start an app only inside a GUI session.
+    After a logout (the 10 Nov WindowServer crash left the gateway at the login window; FileVault
+    means only the owner can log back in) every send fails with -10810 while reads, which are
+    plain sqlite over ssh, keep working. launchd's own answer is exact and free: the `gui/<uid>`
+    domain exists while someone is logged in at the screen and is gone when they are not (rc 0
+    versus rc 112, "Could not find domain"). It touches no app, so it asks for no permission."""
+    try:
+        r = subprocess.run(["/bin/launchctl", "print", f"gui/{os.getuid()}"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.returncode == 0
+
+
+def cmd_session(con, args):
+    """One JSON line: is anyone logged in at the Mac's screen (see gui_session_alive)."""
+    print(json.dumps({"version": 1, "gui": gui_session_alive()}))
+
+
+def cmd_watch(con, args):
+    """Block forever, emitting one line whenever chat.db changes — a push
+    channel for remote clients (Blip) that otherwise poll.
+
+    The line is just a unix timestamp: an INVALIDATION, never content —
+    anything sniffing the stream learns only "a message happened". Detection
+    is mtime on chat.db and its WAL (every Messages write touches the WAL;
+    checkpoints touch the db), sampled every 0.4 s — a local stat is
+    microseconds, so this is effectively free and needs no fswatch install.
+    Exits on SIGPIPE/BrokenPipeError when the consumer (the ssh session)
+    goes away."""
+    import time
+
+    wal = DB_PATH + "-wal"
+
+    def sig():
+        try:
+            st = os.stat(DB_PATH)
+            s = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+        try:
+            wst = os.stat(wal)
+            w = (wst.st_mtime_ns, wst.st_size)
+        except OSError:
+            w = (0, 0)
+        return (s, w)
+
+    last = sig()
+    print("ready", flush=True)
+    ticks = 0
+    try:
+        while True:
+            time.sleep(0.4)
+            cur = sig()
+            if cur != last:
+                last = cur
+                print(int(time.time()), flush=True)
+            # Heartbeat every ~30s: a half-open ssh channel emits nothing
+            # forever, and a silent stream is indistinguishable from a quiet
+            # evening — the client needs a liveness signal to time out on.
+            ticks += 1
+            if ticks >= 75:
+                ticks = 0
+                print("hb", flush=True)
+    except BrokenPipeError:
+        pass
+
+
+def cmd_analyze(con, args):
+    """Relationship-arc analysis for one handle: lifetime totals, by-month,
+    hour-of-day, initiation balance, late-night ratio, message length.
+    Surface the data; you (the human or the agent) write the narrative."""
+    like = f"%{args.handle}%"
+    APPLE_NS_TO_UNIX = "date/1000000000+978307200"
+
+    totals = con.execute(f"""
+        SELECT COUNT(*) AS total,
+               SUM(CASE WHEN m.is_from_me=1 THEN 1 ELSE 0 END) AS sent_by_me,
+               SUM(CASE WHEN m.is_from_me=0 THEN 1 ELSE 0 END) AS sent_by_them,
+               date(MIN(m.date)/1000000000+978307200,'unixepoch','localtime') AS earliest,
+               date(MAX(m.date)/1000000000+978307200,'unixepoch','localtime') AS latest
+        FROM message m JOIN handle h ON h.ROWID=m.handle_id
+        WHERE h.id LIKE ?""", (like,)).fetchone()
+    if not totals or totals["total"] == 0:
+        sys.exit(f"no messages found for handle matching {args.handle!r}")
+
+    monthly = con.execute(f"""
+        SELECT strftime('%Y-%m', {APPLE_NS_TO_UNIX}, 'unixepoch','localtime') AS mo,
+               SUM(CASE WHEN m.is_from_me=1 THEN 1 ELSE 0 END) AS me,
+               SUM(CASE WHEN m.is_from_me=0 THEN 1 ELSE 0 END) AS them,
+               COUNT(*) AS total
+        FROM message m JOIN handle h ON h.ROWID=m.handle_id
+        WHERE h.id LIKE ?
+        GROUP BY mo ORDER BY mo""", (like,)).fetchall()
+
+    hourly = con.execute(f"""
+        SELECT strftime('%H', {APPLE_NS_TO_UNIX}, 'unixepoch','localtime') AS hr,
+               SUM(CASE WHEN m.is_from_me=1 THEN 1 ELSE 0 END) AS me,
+               SUM(CASE WHEN m.is_from_me=0 THEN 1 ELSE 0 END) AS them
+        FROM message m JOIN handle h ON h.ROWID=m.handle_id
+        WHERE h.id LIKE ?
+        GROUP BY hr ORDER BY hr""", (like,)).fetchall()
+
+    init = con.execute(f"""
+        WITH daily AS (
+          SELECT date({APPLE_NS_TO_UNIX},'unixepoch','localtime') AS day,
+                 m.is_from_me, m.date
+          FROM message m JOIN handle h ON h.ROWID=m.handle_id
+          WHERE h.id LIKE ?),
+        first_per_day AS (
+          SELECT day, is_from_me,
+                 ROW_NUMBER() OVER (PARTITION BY day ORDER BY date ASC) rn
+          FROM daily)
+        SELECT SUM(CASE WHEN is_from_me=1 THEN 1 ELSE 0 END) AS me_first,
+               SUM(CASE WHEN is_from_me=0 THEN 1 ELSE 0 END) AS them_first,
+               COUNT(*) AS active_days
+        FROM first_per_day WHERE rn=1""", (like,)).fetchone()
+
+    late = con.execute(f"""
+        SELECT COUNT(*) AS n
+        FROM message m JOIN handle h ON h.ROWID=m.handle_id
+        WHERE h.id LIKE ?
+          AND CAST(strftime('%H',{APPLE_NS_TO_UNIX},'unixepoch','localtime') AS INT)
+              IN (22, 23, 0, 1, 2, 3)""", (like,)).fetchone()
+
+    avg_len = con.execute("""
+        SELECT m.is_from_me,
+               AVG(length(COALESCE(m.text,'')) + length(COALESCE(m.attributedBody,''))) AS avg_len
+        FROM message m JOIN handle h ON h.ROWID=m.handle_id
+        WHERE h.id LIKE ?
+        GROUP BY m.is_from_me""", (like,)).fetchall()
+    me_len = next((r["avg_len"] for r in avg_len if r["is_from_me"] == 1), 0)
+    them_len = next((r["avg_len"] for r in avg_len if r["is_from_me"] == 0), 0)
+
+    contact_name = name_for(args.handle) or "(no contact match)"
+
+    if args.json:
+        out = {
+            "handle": args.handle,
+            "contact_name": contact_name,
+            "lifetime": dict(totals),
+            "monthly": [dict(r) for r in monthly],
+            "hourly":  [dict(r) for r in hourly],
+            "initiation": dict(init) if init else {},
+            "late_night_msgs_22_to_03": late["n"] if late else 0,
+            "late_night_pct": round((late["n"] / totals["total"] * 100) if totals["total"] else 0, 1),
+            "avg_msg_len_me":   round(me_len or 0, 1),
+            "avg_msg_len_them": round(them_len or 0, 1),
+        }
+        print(json.dumps(out, indent=2))
+        return
+
+    print(f"\n  Handle: {args.handle}   Contact: {contact_name}")
+    print(f"  Lifetime: {totals['total']} msgs   you sent {totals['sent_by_me']}   they sent {totals['sent_by_them']}")
+    print(f"  Date range: {totals['earliest']}  to  {totals['latest']}")
+    if init and init["active_days"]:
+        pct_me   = round(100 * init["me_first"]   / init["active_days"])
+        pct_them = round(100 * init["them_first"] / init["active_days"])
+        print(f"  Initiation (first msg of day): you {init['me_first']} ({pct_me}%)   them {init['them_first']} ({pct_them}%)   over {init['active_days']} active days")
+    if late and totals["total"]:
+        pct = round(100 * late["n"] / totals["total"], 1)
+        print(f"  Late-night (22:00 to 03:00): {late['n']} msgs ({pct}% of all)")
+    print(f"  Avg msg length: you {round(me_len or 0):>4} chars   them {round(them_len or 0):>4} chars")
+
+    print("\n  Monthly cadence:")
+    print(f"  {'month':<8}  {'you':>5}  {'them':>5}  {'total':>5}")
+    for r in monthly:
+        print(f"  {r['mo']:<8}  {r['me']:>5}  {r['them']:>5}  {r['total']:>5}")
+
+    print("\n  Hour-of-day distribution (when you talk):")
+    max_n = max((r["me"] + r["them"]) for r in hourly) or 1
+    for r in hourly:
+        n = r["me"] + r["them"]
+        bar = "█" * int(40 * n / max_n)
+        print(f"  {r['hr']}h  {bar:<40}  {n:>4}  (you {r['me']:>3} / them {r['them']:>3})")
+    print()
+
+
+# Commands reachable on the serve channel: read-only queries only.
+# attachment/avatar stream binary and would park the channel behind a 100 MB
+# photo; watch blocks forever by design; serve would recurse. Those keep the
+# one-shot path, which still works and is what everything falls back to.
+SERVE_ALLOWED = {"recent", "from", "thread", "search", "contacts", "chats", "groups", "analyze", "read-state", "session"}
+
+
+def cmd_serve(con, args) -> None:
+    """A long-lived request channel: one process, one open chat.db, many queries.
+
+    A one-shot call pays ~87 ms before it reads a single row — blip-dispatch's
+    Python start, imsg's own, and opening a 218 MB chat.db — while the SQL
+    underneath runs in about a millisecond. On this channel that is paid once,
+    at startup, and every later request is just the query.
+
+    Protocol, newline-delimited request, framed response:
+
+        ->  {"argv": ["--json","--rich","thread","--chat","<id>","40"]}
+        <-  {"status":0,"len":N}\n   followed by exactly N bytes
+
+    A request may carry "stdin", which becomes the command's stdin — so
+    message text keeps riding stdin instead of argv (`search --stdin`) exactly
+    as it does one-shot. Length framing rather than escaping keeps a 122 KB
+    JSON payload from being re-encoded into a JSON string.
+
+    Requests are re-dispatched through build_parser(), the SAME parser the CLI
+    uses: a second hand-rolled command table would drift and become a second
+    security surface. A bad request answers with a status and the loop lives —
+    one malformed line must not take the channel down.
+    """
+    parser = build_parser()
+    out = sys.stdout.buffer
+    stdin = sys.stdin           # bound once: commands swap sys.stdin below
+
+    def reply(status: int, payload: bytes) -> None:
+        out.write(json.dumps({"status": status, "len": len(payload)}).encode() + b"\n")
+        out.write(payload)
+        out.flush()
+
+    out.write(b"ready\n")
+    out.flush()
+
+    contacts_gen = _contacts_generation()
+
+    for line in stdin:
+        line = line.strip()
+        if not line:
+            continue
+        # A one-shot run rebuilt the Contacts index every time; this channel
+        # would have answered with the names it started with until it died.
+        # Four stats, so it costs nothing to check per request.
+        gen = _contacts_generation()
+        if gen != contacts_gen:
+            contacts_gen = gen
+            _forget_contacts()
+        try:
+            req = json.loads(line)
+            argv = req["argv"]
+            if not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
+                raise ValueError("argv must be a list of strings")
+        except Exception as e:
+            reply(64, f"serve: bad request: {e}\n".encode())
+            continue
+
+        # argparse writes usage/errors to stdout or stderr and raises
+        # SystemExit; both must be kept off the wire or they corrupt framing.
+        buf = io.StringIO()
+        real_out, real_err, real_in = sys.stdout, sys.stderr, sys.stdin
+        sys.stdout = sys.stderr = buf
+        try:
+            ns = parser.parse_args(argv)
+        except SystemExit:
+            sys.stdout, sys.stderr, sys.stdin = real_out, real_err, real_in
+            reply(64, ("serve: unusable command: " + buf.getvalue()).encode("utf-8"))
+            continue
+        except Exception as e:
+            sys.stdout, sys.stderr, sys.stdin = real_out, real_err, real_in
+            reply(64, f"serve: unusable command: {e}\n".encode())
+            continue
+
+        if getattr(ns, "cmd", "") not in SERVE_ALLOWED:
+            sys.stdout, sys.stderr, sys.stdin = real_out, real_err, real_in
+            reply(64, f"serve: '{getattr(ns, 'cmd', '?')}' is not available on this channel\n".encode())
+            continue
+
+        stdin_val = req.get("stdin")
+        if stdin_val is not None and not isinstance(stdin_val, str):
+            sys.stdout, sys.stderr, sys.stdin = real_out, real_err, real_in
+            reply(64, b"serve: bad request: stdin must be a string\n")
+            continue
+
+        buf = io.StringIO()
+        status = 0
+        try:
+            sys.stdout = buf
+            sys.stderr = real_err          # a warning belongs in the ssh log, not the payload
+            sys.stdin = io.StringIO(stdin_val or "")
+            ns.func(con, ns)
+        except BrokenPipeError:
+            raise
+        except SystemExit as e:
+            # Subcommands (empty search, bad thread args) call sys.exit();
+            # return an error frame instead of killing the persistent channel.
+            if isinstance(e.code, int):
+                status = e.code
+            else:
+                status = 1
+                if e.code is not None:
+                    buf = io.StringIO()
+                    buf.write(f"{e.code}\n")
+        except Exception as e:
+            # One bad row, one bad request — never the whole channel.
+            buf = io.StringIO()
+            buf.write(f"imsg: {e}\n")
+            status = 1
+        finally:
+            sys.stdout, sys.stderr, sys.stdin = real_out, real_err, real_in
+        reply(status, buf.getvalue().encode("utf-8"))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """The full CLI. Split out of main() so `serve` can re-dispatch requests
+    through the EXACT same parser — a second, hand-rolled command table would
+    drift from this one and become a second security surface."""
+    p = argparse.ArgumentParser(prog="imsg", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    # Top-level convenience flags (also added to each subparser via parents=
+    # so they work POST-subcommand, e.g. `imsg from "+1..." 6 --chrono`)
+    # These live on BOTH the parent (so they parse before the subcommand) and on
+    # each subparser via parents=[common] (so they parse after it). The subparser
+    # copies MUST default to SUPPRESS: a plain store_true defaults to False, and
+    # the subparser writes that False into the namespace AFTER the parent already
+    # set True for a pre-subcommand flag -- silently clobbering it, so
+    # `imsg --json recent 5` was ignored. With SUPPRESS the subparser only sets
+    # these when the flag actually appears after the subcommand; otherwise the
+    # parent's value survives. The parent copies keep a real False default so the
+    # attributes always exist.
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                        help="emit JSON")
+    common.add_argument("--chrono", action="store_true", default=argparse.SUPPRESS,
+                        help="print oldest to newest instead of newest to oldest")
+    common.add_argument("--no-names", action="store_true", default=argparse.SUPPRESS,
+                        help="do not resolve handles via Contacts")
+    common.add_argument("--rich", action="store_true", default=argparse.SUPPRESS,
+                        help="JSON only: fold tapbacks onto their targets and add "
+                             "read_at/edited/retracted/reply_to/attachments/stickers/effect/audio")
+    common.add_argument("--hide-spam", action="store_true", default=argparse.SUPPRESS,
+                        help="omit chats with is_filtered=2 (iPhone Spam)")
+    common.add_argument("--hide-unknown", action="store_true", default=argparse.SUPPRESS,
+                        help="omit chats with is_filtered=1 (Filter Unknown Senders)")
+    common.add_argument("--include-blocked", action="store_true", default=argparse.SUPPRESS,
+                        help="include chats whose sender is in Apple's Blocked Contacts list")
+    # also accept on the parent for `imsg --json recent 5` style
+    p.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--chrono", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--no-names", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--rich", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--hide-spam", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--hide-unknown", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--include-blocked", action="store_true", help=argparse.SUPPRESS)
+
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("recent",   parents=[common]); s.add_argument("n", nargs="?", type=int, default=20); s.set_defaults(func=cmd_recent)
+    s = sub.add_parser("from",     parents=[common]); s.add_argument("handle"); s.add_argument("n", nargs="?", type=int, default=50); s.set_defaults(func=cmd_from)
+    s = sub.add_parser("thread",   parents=[common]); s.add_argument("handle", nargs="?", default=""); s.add_argument("n", nargs="?", type=int, default=50); s.add_argument("--chat", default="", help="exact chat_identifier (groups: 32-hex / chat<digits>)"); s.set_defaults(func=cmd_thread)
+    s = sub.add_parser("search",   parents=[common]); s.add_argument("query", nargs="?", default=""); s.add_argument("n", nargs="?", type=int, default=50)
+    s.add_argument("--stdin", action="store_true", help="read the query from stdin (it is message text: never argv)")
+    s.add_argument("--chat", default="", help="limit search to one chat_identifier"); s.set_defaults(func=cmd_search)
+    s = sub.add_parser("contacts", parents=[common]); s.add_argument("n", nargs="?", type=int, default=30); s.set_defaults(func=cmd_contacts)
+    s = sub.add_parser("chats",    parents=[common]); s.add_argument("n", nargs="?", type=int, default=30); s.set_defaults(func=cmd_chats)
+    s = sub.add_parser("groups",   parents=[common]); s.add_argument("n", nargs="?", type=int, default=2000); s.set_defaults(func=cmd_groups)
+    s = sub.add_parser("analyze",  parents=[common],
+                       help="relationship arc analysis for one handle")
+    s.add_argument("handle")
+    s.set_defaults(func=cmd_analyze)
+    s = sub.add_parser("attachment", parents=[common],
+                       help="stream one attachment's bytes to stdout (id from --rich)")
+    s.add_argument("id")
+    conversion = s.add_mutually_exclusive_group()
+    conversion.add_argument("--jpeg", action="store_true",
+                   help="convert image/* (HEIC) to JPEG via sips before streaming")
+    conversion.add_argument("--png", action="store_true",
+                   help="convert image/* to PNG via sips, preserving sticker transparency")
+    s.add_argument("--max-dim", type=int, default=0, dest="max_dim",
+                   help="with --jpeg/--png, resample to N px on the long edge (inline previews)")
+    s.set_defaults(func=cmd_attachment)
+    s = sub.add_parser("avatar", parents=[common], help="stream a contact photo (JPEG) for a handle, or a group's own photo with --chat")
+    s.add_argument("handle", nargs="?", default="")
+    s.add_argument("--chat", default="", help="group chat_identifier (32-hex / chat<digits>): stream its GroupPhotoImage")
+    s.set_defaults(func=cmd_avatar)
+    s = sub.add_parser("read-state", parents=[common], help="complete metadata-only unread snapshot")
+    s.set_defaults(func=cmd_read_state)
+    s = sub.add_parser("session", parents=[common], help="is anyone logged in at the Mac's screen (sends need it)")
+    s.set_defaults(func=cmd_session)
+    s = sub.add_parser("watch", parents=[common],
+                       help="emit a line whenever chat.db changes (push channel)")
+    s.set_defaults(func=cmd_watch)
+    s = sub.add_parser("serve", parents=[common],
+                       help="long-lived request channel: one open chat.db, many queries")
+    s.set_defaults(func=cmd_serve)
+
+    return p
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    with open_db() as con:
+        args.func(con, args)
+
+
+if __name__ == "__main__":
+    main()

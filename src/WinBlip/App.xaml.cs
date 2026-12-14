@@ -49,9 +49,10 @@ public partial class App : Application
     /// <summary>A second launch was redirected here: come to the front.</summary>
     private void OnActivated(AppActivationArguments e)
     {
-        _window?.ShowAndActivate();
         if (e.Kind == ExtendedActivationKind.AppNotification && e.Data is AppNotificationActivatedEventArgs toast)
             _notifier.Handle(toast);
+        else
+            _window?.ShowAndActivate();
     }
 
     private static void Log(Exception e)

@@ -32,6 +32,7 @@
     <ProjectReference Include="..\WinBlip.Core\WinBlip.Core.csproj" />
   </ItemGroup>
   <ItemGroup>
+    <Content Include="../../third_party/blip/LICENSE" Link="Blip-LICENSE.txt" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Assets\**" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

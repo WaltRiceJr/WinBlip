@@ -1,6 +1,6 @@
 # WinBlip
 
-iMessage on Windows, through your own Mac.
+iMessage on Windows, through your own Mac. Published by [TrustKeeper](https://trustkeeper.org).
 
 WinBlip is a native Windows front end for the Mac-side bridge of [Blip](https://github.com/nixfred/blip).
 Your Mac stays signed in to Messages; WinBlip talks to a handful of small tools on it over SSH. No
@@ -16,9 +16,33 @@ cloud relay, no account, nothing on the Mac but Blip's scripts.
 - Windows 10 2004 or later (built and run on Windows 11), x64 or ARM64.
 - To build: the .NET 10 SDK. Nothing else; the Windows App SDK comes in as a NuGet package.
 
-## Setup
+## Install and connect
 
-One script pairs the PC with the Mac:
+Run the WinBlip MSI for your PC (x64 or ARM64), then open **WinBlip** from Start.
+The installer includes the Windows runtimes and Fred Nix's Blip bridge. Setup uses the
+Windows OpenSSH Client optional feature to create a key. The Mac needs working Python 3
+with SQLite (run `xcode-select --install` in Terminal if needed).
+
+1. On first launch, enter the Mac's address, short account name and SSH port. You can
+   reopen the wizard from **... > Set up a Mac**. Use **Settings** for a custom SSH key.
+2. Compare the fingerprint with the output of the Terminal command shown in the wizard.
+   Only trust a match. If the dedicated key already works, setup skips installation.
+3. Enter your Mac login password to install the bridge and restrict the dedicated key.
+   The wizard uses it for that SSH login only. It leaves an existing bridge in place.
+4. Follow the Full Disk Access instructions below and select **Check access**. Choose
+   **Finish** to save the connection. Be at the Mac to approve the first send.
+
+Cancelling before Finish leaves the saved connection unchanged. Files or keys already
+installed remain in place. Uninstalling WinBlip from Windows leaves user data and Mac
+setup intact. To revoke this PC, remove its matching public key line from
+`~/.ssh/authorized_keys` on the Mac. Keep the bridge if other devices use it.
+
+**... > About WinBlip** shows the installed version, architecture, original project and license.
+
+## Command-line setup
+
+As an alternative, run the PowerShell script from this repository (requires Git or
+`-BlipSource` pointing at a Blip checkout):
 
 ```powershell
 .\scripts\setup-mac.ps1 -MacHost my-mac -User me
@@ -59,6 +83,21 @@ dotnet publish src\WinBlip -c Release -r win-x64 --self-contained -o publish\Win
 publish\WinBlip\WinBlip.exe                      # a folder you can copy anywhere and pin
 ```
 
+## Build the Windows installers
+
+On Windows with the .NET 10 SDK, run from the repository root:
+
+```powershell
+.\scripts\build-installer.ps1
+.\scripts\build-installer.ps1 -Architecture arm64
+```
+
+The script installs WiX 5.0.2 locally, publishes a self-contained build, and writes
+`publish\WinBlip-<version>-<architecture>.msi` plus WiX debugging symbols.
+The MSI installs for all users, adds a Start menu shortcut and supports upgrades and
+removal through Installed apps. Increment `Version` in `src/WinBlip/WinBlip.csproj`
+for a new release. These local builds are unsigned.
+
 ## What it does
 
 - Conversation list with contact names and photos, unread dots, and a filter box (Ctrl+K). Pinned
@@ -66,6 +105,10 @@ publish\WinBlip\WinBlip.exe                      # a folder you can copy anywher
 - Right-click a conversation: Pin / Unpin, Mark as Read / Mark as Unread, Hide Alerts / Show Alerts.
   Pinning, alerts and marking unread change the Mac too, so they follow you to every device. The
   bridge can do this for one-to-one conversations only; for a group those items are greyed out.
+- Hide Conversation, in the same menu, takes a conversation out of the list on this PC only, groups
+  included. Nothing is deleted and the Mac is not told. It comes back by itself with its next message,
+  sent or received; until then a search still finds it (marked with a crossed-out eye), where you can
+  open it or choose Unhide Conversation.
 - Threads with bubbles for iMessage / SMS / RCS, group sender labels, photos (HEIC arrives as JPEG),
   file attachments, link cards, replies, tapbacks, edited and unsent markers, "Read" and "Delivered".
 - Right-click a message: a tapback strip, Reply, Quote and reply, Copy (or Copy selection); on a
@@ -75,6 +118,9 @@ publish\WinBlip\WinBlip.exe                      # a folder you can copy anywher
 - New conversation (Ctrl+N) by name, number or email, looked up in Contacts on the Mac.
 - New messages arrive by push (the bridge watches the Messages database), with a slow poll as a
   safety net. Toast notifications with a reply box; closing the window keeps WinBlip in the tray.
+- Click a security code notification to copy the code without leaving the app you're using.
+  Choose **Open chat** to read the conversation instead. WinBlip recognizes codes in direct
+  messages for five minutes. After that or after a restart, clicking opens the chat.
 - Optional, off by default, in Settings: sending tapbacks and inline replies, and marking a
   conversation read on the Mac when you open it here. While tapbacks or replies are off, the message
   menu offers a shortcut to turn them on.
@@ -110,7 +156,7 @@ scripts             setup-mac.ps1, make-icons.py
   persistent read channel and `imsg watch` for change pings.
 - **Host key.** Trusted on first connect, stored in settings, and a change afterwards is refused with
   an explanation (Settings has "Forget").
-- **On disk.** `%APPDATA%\WinBlip\settings.json`; `%LOCALAPPDATA%\WinBlip` holds read marks, window
+- **On disk.** `%APPDATA%\WinBlip\settings.json`; `%LOCALAPPDATA%\WinBlip` holds read marks, hidden conversations, window
   size, the avatar and attachment cache (clearable in Settings) and `errors.log`. No message text is
   stored. Downloaded attachments carry the Mark of the Web and only known-safe types open directly.
 
@@ -136,6 +182,11 @@ is deleted.
 
 ## Credits
 
+WinBlip © 2026 TrustKeeper.
+
 The bridge, its protocol and the design it implies are [Blip](https://github.com/nixfred/blip) by
-Fred Nix (MIT). WinBlip contains none of Blip's code; the setup script fetches the bridge from Blip's
-repository and installs it on your Mac.
+Fred Nix (MIT). WinBlip bundles the non-test files from Blip's
+[bridge/mac at 2ae6c35](https://github.com/nixfred/blip/tree/2ae6c353b3a541e4c8bad5ea298deb3418efe677/bridge/mac)
+under [third_party/blip](third_party/blip), with the [original MIT notice](third_party/blip/LICENSE).
+The notice also ships as Blip-LICENSE.txt and appears in About. The command-line setup
+script can fetch a separate checkout.

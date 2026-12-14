@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Reflection;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Input;
 using Microsoft.UI.Windowing;
@@ -65,6 +66,8 @@ public sealed partial class MainWindow : Window, IMessageRowHost
         _notifier = notifier;
         _ui = DispatcherQueue.GetForCurrentThread();
         InitializeComponent();
+        SetupMenu.IsEnabled = !host.Demo;
+        if (!host.IsConfigured) Root.Loaded += OnFirstRun;
 
         Title = host.Demo ? "WinBlip (demo)" : "WinBlip";
         ExtendsContentIntoTitleBar = true;
@@ -95,6 +98,7 @@ public sealed partial class MainWindow : Window, IMessageRowHost
 
         _host.SessionChanged += AttachSession;
         _notifier.OpenRequested += chat => _ui.TryEnqueue(() => { ShowAndActivate(); OpenById(chat); });
+        _notifier.CopyRequested += (chat, code) => _ui.TryEnqueue(() => CopyCode(chat, code));
         _notifier.ReplyRequested += (chat, text) => _ui.TryEnqueue(() => ReplyFromToast(chat, text));
 
         try
@@ -277,8 +281,9 @@ public sealed partial class MainWindow : Window, IMessageRowHost
         _drafts.RemoveAll(d => list.Any(c => c.Matches(d.Id)));
         var all = _drafts.Concat(list).ToList();
 
+        // Hidden conversations are out of the list but not out of reach: a search still finds them.
         var query = SearchBox.Text.Trim();
-        var wanted = query.Length == 0 ? all : all.Where(c =>
+        var wanted = query.Length == 0 ? all.Where(c => !c.Hidden).ToList() : all.Where(c =>
             c.Title.Contains(query, StringComparison.CurrentCultureIgnoreCase)
             || c.Preview.Contains(query, StringComparison.CurrentCultureIgnoreCase)
             || c.Id.Contains(query, StringComparison.OrdinalIgnoreCase)).ToList();
@@ -315,7 +320,7 @@ public sealed partial class MainWindow : Window, IMessageRowHost
         }
         finally { _syncing = false; }
 
-        var unread = all.Count(c => c.Unread > 0 && !c.Muted);
+        var unread = all.Count(c => c.Unread > 0 && !c.Muted && !c.Hidden);
         var name = _host.Demo ? "WinBlip (demo)" : "WinBlip";
         Title = unread > 0 ? $"{name} ({unread})" : name;
         TitleText.Text = Title;
@@ -382,6 +387,13 @@ public sealed partial class MainWindow : Window, IMessageRowHost
     {
         var model = _drafts.Concat(_latest).FirstOrDefault(c => c.Matches(chat));
         if (model is null) { _pendingOpen = chat; return false; }
+        if (model.Hidden && _session is { } session)
+        {
+            // Asked for by name (a new conversation to someone hidden): it is wanted again.
+            session.SetHidden(model, false);
+            ApplyConversations(session.Conversations);
+            model = _latest.FirstOrDefault(c => c.Matches(chat)) ?? model;
+        }
         if (!_rows.TryGetValue(model.Id, out var row))
         {
             // Filtered out by the search box: clear it so the row exists.
@@ -455,6 +467,9 @@ public sealed partial class MainWindow : Window, IMessageRowHost
             Add("Mark as Unread", "\uE8BD", c.IsDirect, () => MarkUnread(row));
         Add(c.Muted ? "Show Alerts" : "Hide Alerts", c.Muted ? "\uEA8F" : "\uE7ED", c.IsDirect,
             () => Act(row, c.Muted ? "Could not show alerts on the Mac" : "Could not hide alerts on the Mac", s => s.SetMutedAsync(c, !c.Muted)));
+        // Local only, so it works for groups too. It returns with its next message.
+        menu.Items.Add(new MenuFlyoutSeparator());
+        Add(c.Hidden ? "Unhide Conversation" : "Hide Conversation", c.Hidden ? "\uE890" : "\uED1A", true, () => SetHidden(row, !c.Hidden));
 
         var options = new FlyoutShowOptions();
         if (e.TryGetPosition(anchor, out var at)) options.Position = at;
@@ -471,6 +486,19 @@ public sealed partial class MainWindow : Window, IMessageRowHost
             _host.State.LastConversation = "";
         }
         Act(row, "Marked unread here, but the Mac did not confirm", s => s.MarkUnreadAsync(row.Model));
+    }
+
+    private void SetHidden(ConversationVM row, bool hidden)
+    {
+        if (_session is not { } session) return;
+        if (hidden && row == _active)
+        {
+            Select(null);
+            CloseThread();
+            _host.State.LastConversation = "";
+        }
+        session.SetHidden(row.Model, hidden);
+        ApplyConversations(session.Conversations);
     }
 
     /// <summary>Run something that changes the conversation on the Mac. The sidebar has already moved; say so if the Mac refuses.</summary>
@@ -772,6 +800,21 @@ public sealed partial class MainWindow : Window, IMessageRowHost
         if (_active is { } row) Remove(row.Id, pending);
     }
 
+    private void CopyCode(string chat, string code)
+    {
+        try
+        {
+            var data = new DataPackage();
+            data.SetText(code);
+            if (Clipboard.SetContentWithOptions(data, new ClipboardContentOptions
+                { IsAllowedInHistory = false, IsRoamable = false })) return;
+        }
+        catch (Exception) { /* If the clipboard is busy, show the original message. */ }
+        ShowAndActivate();
+        OpenById(chat);
+        ShowThreadError("Couldn't copy the security code. Copy it from the message.");
+    }
+
     private void ReplyFromToast(string chat, string text)
     {
         var model = _latest.FirstOrDefault(c => c.Matches(chat));
@@ -961,6 +1004,42 @@ public sealed partial class MainWindow : Window, IMessageRowHost
     }
 
     // ---------------------------------------------------------------- dialogs
+
+    private void OnFirstRun(object sender, RoutedEventArgs e)
+    {
+        Root.Loaded -= OnFirstRun;
+        OnSetup(sender, e);
+    }
+
+    private async void OnSetup(object sender, RoutedEventArgs e)
+    {
+        if (_host.Demo) return;
+        var dialog = new SetupDialog(_host.Settings) { XamlRoot = Root.XamlRoot };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        await _host.ApplySettingsAsync(dialog.Result);
+        ShowPane();
+    }
+
+    private async void OnAbout(object sender, RoutedEventArgs e)
+    {
+        var assembly = typeof(App).Assembly;
+        var version = assembly.GetName().Version?.ToString(3);
+        var panel = new StackPanel { Spacing = 10, Width = 380 };
+        panel.Children.Add(new TextBlock { Text = $"Version {version}  ·  {System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture}" });
+        panel.Children.Add(new TextBlock { Text = assembly.GetCustomAttribute<AssemblyCopyrightAttribute>()?.Copyright });
+        panel.Children.Add(new HyperlinkButton { Content = "trustkeeper.org", NavigateUri = new Uri("https://trustkeeper.org"), Padding = new Thickness(0) });
+        panel.Children.Add(new TextBlock
+        {
+            Text = "WinBlip is an open-source Windows client for iMessage through your Mac. It uses the bridge and protocol from Blip, created by Fred Nix and released under the MIT license.",
+            TextWrapping = TextWrapping.Wrap
+        });
+        panel.Children.Add(new HyperlinkButton { Content = "Original Blip project on GitHub", NavigateUri = new Uri("https://github.com/nixfred/blip"), Padding = new Thickness(0) });
+        var notice = new Expander { Header = "Blip license", HorizontalAlignment = HorizontalAlignment.Stretch,
+            Content = new TextBlock { Text = MacSetup.License, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true, FontSize = 12 } };
+        panel.Children.Add(notice);
+        await new ContentDialog { XamlRoot = Root.XamlRoot, Title = "About WinBlip", CloseButtonText = "Close",
+            Content = new ScrollViewer { Content = panel } }.ShowAsync();
+    }
 
     private async void OnSettings(object sender, RoutedEventArgs e)
     {

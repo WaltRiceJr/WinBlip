@@ -3,3 +3,6 @@ obj/
 .vs/
 *.user
 publish/
+
+.wix/
+__pycache__/

@@ -109,7 +109,7 @@ public sealed class SshTransport(SshOptions options) : ITransport
 
     private string Describe(Exception e) => e switch
     {
-        SshAuthenticationException => $"The Mac refused the key ({e.Message}). Run the setup script to enrol it.",
+        SshAuthenticationException => $"The Mac refused the key ({e.Message}). Choose Set up a Mac to enrol it.",
         SocketException or SshOperationTimeoutException or TimeoutException => $"Cannot reach {options.Host} ({e.Message}).",
         SshConnectionException => $"Connection to {options.Host} dropped ({e.Message}).",
         _ => $"{options.Host}: {e.Message}",

@@ -23,6 +23,8 @@ public sealed partial class Conversation
     public bool Pinned { get; init; }
     public int PinOrder { get; init; }
     public bool Muted { get; init; }
+    /// <summary>Put out of sight on this machine until its next message. Still found by a search.</summary>
+    public bool Hidden { get; init; }
     public IReadOnlyList<string> Participants { get; init; } = [];
     /// <summary>handle to short display name, for sender labels in a group.</summary>
     public IReadOnlyDictionary<string, string> ParticipantNames { get; init; } = new Dictionary<string, string>();
@@ -40,7 +42,7 @@ public sealed partial class Conversation
             || Aliases.Contains(chat, StringComparer.OrdinalIgnoreCase));
 
     /// <summary>Everything the sidebar draws; two snapshots with the same signature look the same.</summary>
-    public string Signature => $"{Id}|{Title}|{Preview}|{LastTs}|{Unread}|{Pinned}|{PinOrder}|{Muted}|{Service}";
+    public string Signature => $"{Id}|{Title}|{Preview}|{LastTs}|{Unread}|{Pinned}|{PinOrder}|{Muted}|{Service}|{Hidden}";
 
     public static Conversation Draft(string handle, string? name) => new()
     {
@@ -65,6 +67,7 @@ public static class ConversationBuilder
     /// <param name="knownNames">chat id to a contact name learned earlier; filled in as names are seen.</param>
     /// <param name="localUnread">chat ids the user marked unread on this machine.</param>
     /// <param name="overrides">pin and alert changes that are still on their way to the Mac.</param>
+    /// <param name="hidden">chat id to the newest stamp it had when the user hid it here; a later message shows it again.</param>
     public static List<Conversation> Build(
         IReadOnlyList<WireChat> chats,
         IReadOnlyList<WireGroup>? groups,
@@ -72,7 +75,8 @@ public static class ConversationBuilder
         IReadOnlyDictionary<string, string> readMarks,
         IDictionary<string, string> knownNames,
         IReadOnlySet<string>? localUnread = null,
-        IReadOnlyDictionary<string, ChatOverride>? overrides = null)
+        IReadOnlyDictionary<string, ChatOverride>? overrides = null,
+        IReadOnlyDictionary<string, string>? hidden = null)
     {
         var groupById = new Dictionary<string, WireGroup>(StringComparer.OrdinalIgnoreCase);
         foreach (var g in groups ?? []) groupById[g.Chat] = g;
@@ -125,6 +129,7 @@ public static class ConversationBuilder
             if (unread == 0 && localUnread?.Contains(c.Id) == true) unread = 1;
             var wish = overrides?.GetValueOrDefault(c.Id);
             var pinned = wish?.Pinned ?? c.Pinned;
+            var last = c.Last is null or "?" ? "" : c.Last;
 
             list.Add(new Conversation
             {
@@ -135,12 +140,13 @@ public static class ConversationBuilder
                 Guid = group?.Guid ?? "",
                 Service = NormalizeService(c.Service),
                 Preview = PreviewOf(c, isGroup),
-                LastTs = c.Last is null or "?" ? "" : c.Last,
+                LastTs = last,
                 LastFromMe = c.LastFromMe,
                 Unread = unread,
                 Pinned = pinned,
                 PinOrder = pinned ? c.PinOrder ?? int.MaxValue : int.MaxValue,     // a new pin goes last
                 Muted = wish?.Muted ?? c.Muted,
+                Hidden = hidden is not null && hidden.TryGetValue(c.Id, out var hiddenAt) && string.CompareOrdinal(last, hiddenAt) <= 0,
                 Participants = group?.Participants ?? [],
                 ParticipantNames = names,
             });

@@ -66,6 +66,8 @@ public sealed class AppState
     public Dictionary<string, string> ReadMarks { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>Conversations the user marked unread here; opening one clears it.</summary>
     public HashSet<string> LocalUnread { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>Conversations hidden here, each with the stamp of its newest message at the time. Anything newer brings it back.</summary>
+    public Dictionary<string, string> Hidden { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public int WindowWidth { get; set; } = 1040;
     public int WindowHeight { get; set; } = 720;
     public string LastConversation { get; set; } = "";

@@ -63,8 +63,14 @@
                                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE72C;" /></MenuFlyoutItem.Icon>
                                 </MenuFlyoutItem>
                                 <MenuFlyoutSeparator />
+                                <MenuFlyoutItem x:Name="SetupMenu" Text="Set up a Mac…" Click="OnSetup">
+                                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE77F;" /></MenuFlyoutItem.Icon>
+                                </MenuFlyoutItem>
                                 <MenuFlyoutItem Text="Settings" Click="OnSettings">
                                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE713;" /></MenuFlyoutItem.Icon>
+                                </MenuFlyoutItem>
+                                <MenuFlyoutItem Text="About WinBlip" Click="OnAbout">
+                                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE946;" /></MenuFlyoutItem.Icon>
                                 </MenuFlyoutItem>
                             </MenuFlyout>
                         </Button.Flyout>
@@ -162,6 +168,8 @@
                                                   Visibility="{x:Bind PinnedVisibility, Mode=OneWay}" />
                                         <FontIcon Glyph="&#xE7ED;" FontSize="11" Foreground="{ThemeResource TextFillColorTertiaryBrush}"
                                                   Visibility="{x:Bind MutedVisibility, Mode=OneWay}" />
+                                        <FontIcon Glyph="&#xED1A;" FontSize="11" Foreground="{ThemeResource TextFillColorTertiaryBrush}"
+                                                  Visibility="{x:Bind HiddenVisibility, Mode=OneWay}" ToolTipService.ToolTip="Hidden until its next message" />
                                         <TextBlock Text="{x:Bind Time, Mode=OneWay}" FontSize="11.5"
                                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                     </StackPanel>
@@ -306,10 +314,9 @@
                         no server sits in between.
                     </TextBlock>
                     <TextBlock TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}">
-                        First run <Run FontFamily="Consolas" Text="scripts\setup-mac.ps1" /> once to install the bridge on the Mac
-                        and enrol a dedicated key. Then enter the Mac's address here.
+                        Have your Mac nearby. Setup will guide you through Remote Login, install the bridge and check access to Messages.
                     </TextBlock>
-                    <Button Content="Connect a Mac" Style="{ThemeResource AccentButtonStyle}" Click="OnSettings" />
+                    <Button Content="Connect a Mac" Style="{ThemeResource AccentButtonStyle}" Click="OnSetup" />
                 </StackPanel>
             </Grid>
         </Grid>

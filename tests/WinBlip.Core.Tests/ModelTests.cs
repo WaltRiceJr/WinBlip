@@ -104,6 +104,22 @@ public class ConversationBuilderTests
         Assert.Equal([1, 0], list.Select(c => c.Unread));
     }
 
+    [Fact]
+    public void A_hidden_conversation_stays_hidden_until_something_newer_than_what_was_hidden()
+    {
+        var hidden = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["+15555550101"] = "2026-01-05T00:00:00Z" };
+        List<Conversation> With(string last) => ConversationBuilder.Build(
+            [Chat("+15555550101", last), Chat("+15555550102", "2026-01-04T00:00:00Z")], [], null,
+            new Dictionary<string, string>(), new Dictionary<string, string>(), hidden: hidden);
+
+        Assert.Equal([true, false], With("2026-01-05T00:00:00Z").Select(c => c.Hidden));
+        Assert.Equal([false, false], With("2026-01-05T00:00:01Z").Select(c => c.Hidden));
+        // Still listed, for a search to find; and the row redraws when the mark is lifted.
+        var shown = ConversationBuilder.Build([Chat("+15555550101", "2026-01-05T00:00:00Z")], [], null,
+            new Dictionary<string, string>(), new Dictionary<string, string>())[0];
+        Assert.NotEqual(shown.Signature, With("2026-01-05T00:00:00Z")[0].Signature);
+    }
+
     [Theory]
     [InlineData("+15555550101", true)]
     [InlineData("theo@example.com", true)]

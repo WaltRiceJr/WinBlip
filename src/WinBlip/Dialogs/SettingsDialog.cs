@@ -170,7 +170,7 @@ public sealed class SettingsDialog : ContentDialog
             {
                 var why = chats.ErrorLine("imsg failed");
                 _testResult.Text = why.Contains("not found", StringComparison.OrdinalIgnoreCase) || why.Contains("No such file", StringComparison.OrdinalIgnoreCase)
-                    ? $"Connected, but the bridge tools are not installed on the Mac ({why}). Run scripts\\setup-mac.ps1."
+                    ? $"Connected, but the bridge tools are not installed on the Mac ({why}). Choose Set up a Mac from the main menu."
                     : $"Connected, but the Mac could not read Messages: {why}. Grant Full Disk Access to /usr/libexec/sshd-keygen-wrapper in System Settings on the Mac.";
             }
         }
