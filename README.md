@@ -182,7 +182,8 @@ is deleted.
 
 ## Credits
 
-WinBlip © 2026 TrustKeeper.
+WinBlip © 2026 TrustKeeper, released under the [MIT license](LICENSE). The license ships as
+LICENSE.txt next to the app and appears in About.
 
 The bridge, its protocol and the design it implies are [Blip](https://github.com/nixfred/blip) by
 Fred Nix (MIT). WinBlip bundles the non-test files from Blip's

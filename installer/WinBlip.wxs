@@ -11,7 +11,7 @@
     <Icon Id="WinBlipIcon" SourceFile="src\WinBlip\Assets\winblip.ico" />
     <Property Id="ARPPRODUCTICON" Value="WinBlipIcon" />
     <Property Id="ARPURLINFOABOUT" Value="https://trustkeeper.org" />
-    <Property Id="ARPCOMMENTS" Value="WinBlip © 2026 TrustKeeper. Uses the Blip bridge by Fred Nix (MIT)." />
+    <Property Id="ARPCOMMENTS" Value="WinBlip © 2026 TrustKeeper (MIT). Uses the Blip bridge by Fred Nix (MIT)." />
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="WinBlip" />
     </StandardDirectory>

@@ -1030,16 +1030,22 @@ public sealed partial class MainWindow : Window, IMessageRowHost
         panel.Children.Add(new HyperlinkButton { Content = "trustkeeper.org", NavigateUri = new Uri("https://trustkeeper.org"), Padding = new Thickness(0) });
         panel.Children.Add(new TextBlock
         {
-            Text = "WinBlip is an open-source Windows client for iMessage through your Mac. It uses the bridge and protocol from Blip, created by Fred Nix and released under the MIT license.",
+            Text = "WinBlip is an open-source Windows client for iMessage through your Mac, released under the MIT license. It uses the bridge and protocol from Blip, created by Fred Nix and released under the MIT license.",
             TextWrapping = TextWrapping.Wrap
         });
         panel.Children.Add(new HyperlinkButton { Content = "Original Blip project on GitHub", NavigateUri = new Uri("https://github.com/nixfred/blip"), Padding = new Thickness(0) });
-        var notice = new Expander { Header = "Blip license", HorizontalAlignment = HorizontalAlignment.Stretch,
-            Content = new TextBlock { Text = MacSetup.License, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true, FontSize = 12 } };
-        panel.Children.Add(notice);
+        string ownLicense;
+        using (var stream = assembly.GetManifestResourceStream("WinBlip.LICENSE")!)
+        using (var reader = new StreamReader(stream)) ownLicense = reader.ReadToEnd();
+        panel.Children.Add(LicenseNotice("WinBlip license (MIT)", ownLicense));
+        panel.Children.Add(LicenseNotice("Blip license", MacSetup.License));
         await new ContentDialog { XamlRoot = Root.XamlRoot, Title = "About WinBlip", CloseButtonText = "Close",
             Content = new ScrollViewer { Content = panel } }.ShowAsync();
     }
+
+    private static Expander LicenseNotice(string header, string text) =>
+        new() { Header = header, HorizontalAlignment = HorizontalAlignment.Stretch,
+            Content = new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true, FontSize = 12 } };
 
     private async void OnSettings(object sender, RoutedEventArgs e)
     {
