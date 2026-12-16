@@ -22,6 +22,7 @@ public sealed class NewConversationDialog : ContentDialog
     private CancellationTokenSource? _search;
 
     public string? Handle { get; private set; }
+    public string Query => _to.Text.Trim();
     public string? DisplayName { get; private set; }
 
     public NewConversationDialog(BridgeClient bridge)
@@ -29,6 +30,7 @@ public sealed class NewConversationDialog : ContentDialog
         _bridge = bridge;
         Title = "New message";
         PrimaryButtonText = "Start";
+        SecondaryButtonText = "Contacts";
         CloseButtonText = "Cancel";
         DefaultButton = ContentDialogButton.Primary;
         IsPrimaryButtonEnabled = false;

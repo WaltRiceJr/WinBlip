@@ -57,6 +57,17 @@ public class RealBridgeTests
     private const string Alice = "+15555550111", Bob = "+15555550112", Group = "chat900000000000000001";
 
     [RealBridgeFact]
+    public async Task Contact_directory_and_review_work_with_empty_fixture()
+    {
+        await using var bridge = new BridgeClient(RealBridge.Transport());
+        var client = bridge.Contacts;
+        Assert.Empty(await client.DirectoryAsync(default));
+        Assert.Empty(await client.SourcesAsync(default));
+        Assert.Empty((await client.MatchesAsync(Alice, default)).Candidates);
+        Assert.Equal(2, (await client.AuditAsync([Alice, Bob], default)).NoMatchCount);
+    }
+
+    [RealBridgeFact]
     public async Task The_dispatcher_answers_and_refuses_what_is_not_a_bridge_tool()
     {
         await using var t = RealBridge.Transport();

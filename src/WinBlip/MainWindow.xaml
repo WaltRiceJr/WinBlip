@@ -69,6 +69,9 @@
                         <FontIcon Glyph="&#xE712;" FontSize="16" />
                         <Button.Flyout>
                             <MenuFlyout Placement="BottomEdgeAlignedRight">
+                                <MenuFlyoutItem Text="Contacts" Click="OnContacts" KeyboardAcceleratorTextOverride="Ctrl+Shift+C">
+                                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE77B;" /></MenuFlyoutItem.Icon>
+                                </MenuFlyoutItem>
                                 <MenuFlyoutItem Text="Mark all as read" Click="OnMarkAllRead">
                                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8C3;" /></MenuFlyoutItem.Icon>
                                 </MenuFlyoutItem>
@@ -241,7 +244,12 @@
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto" />
                             <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
+                        <Button Grid.Column="2" Click="OnReviewContacts" Style="{ThemeResource SubtleButtonStyle}"
+                                ToolTipService.ToolTip="Contact details and participants" AutomationProperties.Name="Contact details and participants">
+                            <FontIcon Glyph="&#xE77B;" FontSize="18" />
+                        </Button>
                         <PersonPicture x:Name="HeaderPicture" Width="36" Height="36" />
                         <StackPanel Grid.Column="1" VerticalAlignment="Center">
                             <TextBlock x:Name="HeaderTitle" FontSize="15" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />

@@ -100,6 +100,7 @@ public sealed partial class MainWindow : Window, IMessageRowHost
         Divider.Highlight += active => Grip.Opacity = active ? 1 : 0.45;
         ApplySidebarVisibility(host.State.SidebarCollapsed);
         AddAccelerator(VirtualKey.B, VirtualKeyModifiers.Control, ToggleSidebar);
+        AddAccelerator(VirtualKey.C, VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift, () => ShowContacts(null));
         AddAccelerator(VirtualKey.N, VirtualKeyModifiers.Control, () => OnNewConversation(this, new RoutedEventArgs()));
         AddAccelerator(VirtualKey.K, VirtualKeyModifiers.Control, () =>
         {
@@ -619,6 +620,7 @@ public sealed partial class MainWindow : Window, IMessageRowHost
             menu.Items.Add(item);
         }
 
+        Add(c.IsGroup ? "Group participants" : "Contact details", "\uE77B", true, () => ShowContacts(c));
         // Pinning and alerts require a direct handle. Read actions also accept group IDs.
         Add(c.Pinned ? "Unpin" : "Pin", c.Pinned ? "\uE77A" : "\uE718", c.IsDirect,
             () => Act(row, c.Pinned ? "Could not unpin on the Mac" : "Could not pin on the Mac", s => s.SetPinnedAsync(c, !c.Pinned)));
@@ -1306,14 +1308,40 @@ public sealed partial class MainWindow : Window, IMessageRowHost
         if (_active is not null) RenderItems();       // tapback / reply menus follow the new settings
     }
 
+    private bool _contactsOpen;
+    private void OnContacts(object sender, RoutedEventArgs e) => ShowContacts(null);
+    private void OnReviewContacts(object sender, RoutedEventArgs e) => ShowContacts(_active?.Model);
+
+    private async void ShowContacts(Conversation? chat, string query = "")
+    {
+        if (_contactsOpen || _session is not { } session) return;
+        _contactsOpen = true;
+        try
+        {
+            var view = new ContactsView();
+            await view.ShowAsync(this, Root.XamlRoot, session, _host.Media, _host.Demo, chat, query);
+            if (session == _session && view.Handle is { Length: > 0 } handle)
+                StartConversation(handle, view.DisplayName);
+        }
+        catch (Exception ex) { ShowSidebarNotice("Contacts", ex.Message); }
+        finally { _contactsOpen = false; }
+    }
+
     private async void OnNewConversation(object sender, RoutedEventArgs e)
     {
         if (_session is null) return;
         var dialog = new NewConversationDialog(_session.Bridge) { XamlRoot = Root.XamlRoot };
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary || dialog.Handle is not { Length: > 0 } handle) return;
+        var result = await dialog.ShowAsync();
+        if (result == ContentDialogResult.Secondary) ShowContacts(null, dialog.Query);
+        if (result == ContentDialogResult.Primary && dialog.Handle is { Length: > 0 } handle)
+            StartConversation(handle, dialog.DisplayName);
+    }
+
+    private void StartConversation(string handle, string? name)
+    {
         if (OpenById(handle)) return;
         _pendingOpen = null;
-        _drafts.Insert(0, Conversation.Draft(handle, dialog.DisplayName));
+        _drafts.Insert(0, Conversation.Draft(handle, name));
         ApplyConversations(_latest);
         OpenById(handle);
     }

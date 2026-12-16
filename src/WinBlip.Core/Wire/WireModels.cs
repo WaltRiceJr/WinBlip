@@ -175,6 +175,11 @@ public sealed class WireContact
 {
     public string? Name { get; set; }
     public string? Org { get; set; }
+    public string? First { get; set; }
+    public string? Last { get; set; }
+    public string? Nick { get; set; }
+    public string? Title { get; set; }
+    public double? Modified { get; set; }
     public List<WirePhone>? Phones { get; set; }
     public List<WireEmail>? Emails { get; set; }
 }

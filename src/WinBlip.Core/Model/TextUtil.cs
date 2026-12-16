@@ -25,11 +25,17 @@ public static partial class TextUtil
 
     public static string ContactLabelSuffix(string? label)
     {
+        var text = ContactLabel(label);
+        return text.Length == 0 ? "" : $"  ({text})";
+    }
+
+    public static string ContactLabel(string? label)
+    {
         var text = label?.Trim() ?? "";
         // Apple Contacts wraps standard labels but leaves custom labels alone.
         if (text.StartsWith("_$!<", StringComparison.Ordinal) && text.EndsWith(">!$_", StringComparison.Ordinal))
             text = text[4..^4].Trim();
-        return text.Length == 0 ? "" : $"  ({text})";
+        return text;
     }
 
     /// <summary>A handle the way a person would write it: +15551234567 becomes (555) 123-4567.</summary>

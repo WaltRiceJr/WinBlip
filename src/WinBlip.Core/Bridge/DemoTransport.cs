@@ -13,7 +13,7 @@ namespace WinBlip.Core.Bridge;
 /// every number is in the 555-01xx range reserved for fiction. Sends are simulated:
 /// nothing leaves this process.
 /// </summary>
-public sealed class DemoTransport : ITransport
+public sealed partial class DemoTransport : ITransport
 {
     private readonly object _gate = new();
     private readonly List<WireMessage> _messages = [];
@@ -175,7 +175,7 @@ public sealed class DemoTransport : ITransport
                 "imsg-read" => Read(args),
                 "imsg-react" => React(args),
                 "imsg-reply" => Reply(args, stdin.ToArray()),
-                "contacts" => Contacts(args),
+                "contacts" or "contact-save" => Contacts(tool, args, stdin),
                 _ => new ExecResult(64, [], $"blip-dispatch: '{tool}' is not a Blip tool\n"),
             };
         }
@@ -453,20 +453,6 @@ public sealed class DemoTransport : ITransport
         _messages[^1].ReplyTo = new WireReplyTo { Text = target.Text, FromMe = target.FromMe };
         _ = Task.Run(async () => { await Task.Delay(150).ConfigureAwait(false); Tick(); });
         return Text("ok\n");
-    }
-
-    private ExecResult Contacts(IReadOnlyList<string> args)
-    {
-        var positional = args.Where(a => !a.StartsWith('-')).ToList();
-        var query = positional.Count > 1 ? positional[1] : "";
-        var hits = _people.Values.Where(p => p.Name.Length > 0 && (p.Name.Contains(query, StringComparison.OrdinalIgnoreCase) || p.Handle.Contains(query)))
-            .Select(p => new WireContact
-            {
-                Name = p.Name,
-                Phones = p.Handle.Contains('@') ? [] : [new WirePhone { Number = p.Handle, Label = "mobile" }],
-                Emails = p.Handle.Contains('@') ? [new WireEmail { Address = p.Handle }] : [],
-            }).ToList();
-        return Json(hits);
     }
 
     // ---------------------------------------------------------------- invented pictures

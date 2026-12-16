@@ -140,6 +140,10 @@ for a new release. These local builds are unsigned.
 - Click the smiley beside the composer to browse emoji by category or search by name or shortcode.
   Choosing an emoji replaces the selection or inserts at the caret. Recent choices last for the session.
 - New conversation (Ctrl+N) by name, number or email, looked up in Contacts on the Mac.
+- Open Contacts from the Messages menu (Ctrl+Shift+C) or New Message. Search the in-memory directory by name, nickname, organization, phone or email, or browse the 50 most recently changed contacts. Use the contact icon in a conversation to see the sender or group participants. Choose a phone number or email to start a draft.
+- Create a contact in the Mac's default account, inspect account counts, or review up to 200 distinct addresses from recent conversations for duplicates and shared numbers. The review leaves all cards unchanged.
+- Use **Review Mac cards** with a phone number or email to select a specific card, inspect its fields, copy or save a vCard, or open it in Contacts on the Mac. Exported cards may include private notes and photos. Editing, merging and deleting are handled on the Mac. Shared city lookup uses existing Find My sharing only when requested.
+- In demo mode, try Maya's two cards. New demo contacts last for the current session.
 - New messages arrive by push (the bridge watches the Messages database), with a slow poll as a
   safety net. Toast notifications with a reply box; closing the window keeps WinBlip in the tray.
 - Click a security code notification to copy the code without leaving the app you're using.

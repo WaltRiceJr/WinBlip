@@ -29,6 +29,7 @@ public sealed class BridgeClient(ITransport transport, Func<BridgeFilters>? filt
     private bool _disposed;
 
     public ITransport Transport => transport;
+    public ContactClient Contacts { get; } = new(transport);
 
     public Task ConnectAsync(CancellationToken ct) => transport.ConnectAsync(ct);
 
