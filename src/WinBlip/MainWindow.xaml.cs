@@ -1153,6 +1153,7 @@ public sealed partial class MainWindow : Window, IMessageRowHost
 
     // ---------------------------------------------------------------- IMessageRowHost
 
+    bool IMessageRowHost.AutoLinkPreviews => _host.Settings.AutoLinkPreviews;
     MediaCache? IMessageRowHost.Media => _host.Media;
     bool IMessageRowHost.IsGroup => _active?.Model.IsGroup == true;
     bool IMessageRowHost.UnsendEnabled => _host.Settings.Unsend;

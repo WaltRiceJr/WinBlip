@@ -32,6 +32,7 @@ public sealed class AppSettings
     public bool NotificationPreview { get; set; } = true;
     public bool CloseToTray { get; set; } = true;
 
+    public bool AutoLinkPreviews { get; set; }
     public bool HideSpam { get; set; }
     public bool HideUnknown { get; set; }
     /// <summary>Tapbacks drive Messages' own buttons through Accessibility on the Mac: opt-in, as in Blip.</summary>

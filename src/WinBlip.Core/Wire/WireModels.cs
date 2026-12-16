@@ -64,8 +64,42 @@ public sealed class WireAttachment
 public sealed class WireStickerOverlay
 {
     public WireAttachment? Attachment { get; set; }
+    public string? Guid { get; set; }
+    public int Part { get; set; }
+    public bool Reaction { get; set; }
+    public StickerPlacement? Placement { get; set; }
+
+    // Some bridge versions include the transform only inside attachment.sticker.
+    [JsonIgnore]
+    public StickerPlacement? EffectivePlacement
+    {
+        get
+        {
+            if (Placement is { Valid: true }) return Placement;
+            if (Attachment?.Sticker is not { ValueKind: JsonValueKind.Object } sticker ||
+                !sticker.TryGetProperty("placement", out var value) || value.ValueKind != JsonValueKind.Object) return null;
+            try { return value.Deserialize<StickerPlacement>(WireJson.Options) is { Valid: true } p ? p : null; }
+            catch (JsonException) { return null; }
+        }
+    }
     public bool FromMe { get; set; }
     public string? By { get; set; }
+}
+
+public sealed record StickerPlacement(double X, double Y, double Scale, double Rotation)
+{
+    [JsonIgnore] public bool Valid => X is >= -3 and <= 3 && Y is >= -3 and <= 3 && Scale is >= 0.1 and <= 4
+        && Math.Abs(Rotation) <= Math.Tau;
+
+    public (double Left, double Top, double Size, double Degrees) Fit(double width, double height)
+    {
+        // The axis-aligned bounding box grows when a square sticker is rotated.
+        var factor = Math.Abs(Math.Cos(Rotation)) + Math.Abs(Math.Sin(Rotation));
+        var size = Math.Min(Math.Clamp(40 * Scale, 24, 120), Math.Min(width, height) / factor);
+        var radius = Math.Min(size * factor, Math.Min(width, height)) / 2;
+        return (Math.Clamp(X * width, radius, width - radius) - size / 2,
+                Math.Clamp(Y * height, radius, height - radius) - size / 2, size, Rotation * 180 / Math.PI);
+    }
 }
 
 public sealed class WireReplyTo

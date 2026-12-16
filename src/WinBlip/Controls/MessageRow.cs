@@ -17,6 +17,7 @@ namespace WinBlip.Controls;
 public interface IMessageRowHost
 {
     MediaCache? Media { get; }
+    bool AutoLinkPreviews { get; }
     bool IsGroup { get; }
     bool TapbacksEnabled { get; }
     bool UnsendEnabled { get; }
@@ -38,7 +39,7 @@ public interface IMessageRowHost
 /// off it (sender, quoted reply, photos, files, a link card, tapbacks, a receipt). Built in
 /// code because almost every part is optional and the list recycles its containers.
 /// </summary>
-public sealed class MessageRow : UserControl
+public sealed partial class MessageRow : UserControl
 {
     public static IMessageRowHost? Host { get; set; }
 
@@ -52,7 +53,8 @@ public sealed class MessageRow : UserControl
         ("laugh", "😂", "Laugh"), ("emphasize", "‼️", "Emphasize"), ("question", "❓", "Question"),
     ];
 
-    private FrameworkElement? _column, _card;
+    private FrameworkElement? _column;
+    private readonly List<FrameworkElement> _mediaCards = [];
     private const double CardWidth = 300;
 
     /// <summary>
@@ -73,7 +75,7 @@ public sealed class MessageRow : UserControl
         {
             var width = BubbleWidth(e.NewSize.Width);
             if (_column is not null) _column.MaxWidth = width;
-            if (_card is not null) _card.Width = Math.Min(CardWidth, width);
+            foreach (var card in _mediaCards) card.Width = Math.Min(CardWidth, width);
         };
     }
 
@@ -84,7 +86,8 @@ public sealed class MessageRow : UserControl
 
     private void Rebuild()
     {
-        _column = _card = null;
+        _column = null;
+        _mediaCards.Clear();
         if (Item is not ThreadItem item) { Content = null; return; }
 
         if (item.IsDivider)
@@ -110,7 +113,7 @@ public sealed class MessageRow : UserControl
         {
             HorizontalAlignment = side,
             Spacing = 2,
-            Margin = new Thickness(gutter ? 36 : 0, item.Tapbacks.Count > 0 ? 9 : 0, 0, 0),
+            Margin = new Thickness(gutter ? 36 : 0, item.Tapbacks.Count > 0 || item.Stickers.Any(s => s.Reaction) ? 12 : 0, 0, 0),
             MaxWidth = BubbleWidth(ActualWidth),
         };
         _column = column;
@@ -177,12 +180,22 @@ public sealed class MessageRow : UserControl
         }
         if (item.Link is not null) column.Children.Add(LinkCard(item, item.Link, side, host));
 
-        if (body is null && item.Tapbacks.Count > 0 && column.Children.Count > 0)
+        if (body is null && (item.Tapbacks.Count > 0 || item.Stickers.Count > 0) && column.Children.Count > 0)
         {
             // A photo or card with reactions and no text: hang the pill off the last part.
             var last = (FrameworkElement)column.Children[^1];
             column.Children.RemoveAt(column.Children.Count - 1);
             column.Children.Add(WithTapbacks(last, item, mine, side));
+        }
+
+        AddLooseStickers(column, item, side);
+        if (!item.Tombstone && item.Pending is null && host?.Media is { } cache && item.Text.Contains("://"))
+        {
+            var links = TextUtil.Linkify(item.Text).Select(s => s.Url).OfType<string>()
+                .Where(u => u != item.Link?.Url && Uri.TryCreate(u, UriKind.Absolute, out var uri) && WebPreviews.Allowed(uri))
+                .Distinct().Take(3).ToList();
+            foreach (var address in links)
+                column.Children.Add(WebPreview(item, address, side, cache.Web, host.AutoLinkPreviews, links.Count > 1));
         }
 
         if (item.Caption.Length > 0) column.Children.Add(Caption(item, side, host));
@@ -228,11 +241,12 @@ public sealed class MessageRow : UserControl
         };
     }
 
-    private static FrameworkElement WithTapbacks(FrameworkElement body, ThreadItem item, bool mine, HorizontalAlignment side)
+    private FrameworkElement WithTapbacks(FrameworkElement body, ThreadItem item, bool mine, HorizontalAlignment side)
     {
-        if (item.Tapbacks.Count == 0) return body;
+        if (item.Tapbacks.Count == 0 && item.Stickers.Count == 0) return body;
         var grid = new Grid { HorizontalAlignment = side };
         grid.Children.Add(body);
+        AddStickerLayer(grid, item);
         var pills = new StackPanel
         {
             Orientation = Orientation.Horizontal,
@@ -261,6 +275,8 @@ public sealed class MessageRow : UserControl
             ToolTipService.SetToolTip(pill, t.Who);
             pills.Children.Add(pill);
         }
+        foreach (var sticker in item.Stickers.Where(s => s.Reaction).Take(3))
+            pills.Children.Add(Sticker(item, sticker, 30));
         grid.Children.Add(pills);
         return grid;
     }
@@ -314,6 +330,17 @@ public sealed class MessageRow : UserControl
 
     private FrameworkElement Attachment(ThreadItem item, WireAttachment a, HorizontalAlignment side, IMessageRowHost? host)
     {
+        if (host?.Media is { } audioCache && a.Id is { Length: > 0 }
+            && (a.IsAudio || item.Message?.Audio == true && !a.IsImage && !a.IsVideo && !a.IsSticker))
+        {
+            var player = new AudioMessage(audioCache, a, side, () => host.OpenAttachment(a, false));
+            player.Width = Math.Min(CardWidth, BubbleWidth(ActualWidth));
+            _mediaCards.Add(player);
+            Hook(player, item, attachment: a);
+            return player;
+        }
+        if (a.IsSticker && string.IsNullOrEmpty(a.Id))
+            return new TextBlock { Text = StickerName(a), FontStyle = Windows.UI.Text.FontStyle.Italic, HorizontalAlignment = side };
         var inline = (a.IsImage || a.IsSticker) && !string.IsNullOrEmpty(a.Id) && (a.Bytes ?? 0) <= MediaCache.AutoLoadBytes;
         if (!inline || host?.Media is not { } media) return FileChip(item, a, side, host, null);
 
@@ -412,7 +439,7 @@ public sealed class MessageRow : UserControl
             HorizontalAlignment = side,
             Child = stack,
         };
-        _card = card;
+        _mediaCards.Add(card);
         var words = new StackPanel { Padding = new Thickness(12, 8, 12, 10), Spacing = 1 };
         var title = string.IsNullOrWhiteSpace(link.Title) ? link.Url! : link.Title!;
         words.Children.Add(new TextBlock
@@ -420,6 +447,9 @@ public sealed class MessageRow : UserControl
             Text = title, FontSize = 13, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap,
             MaxLines = 2, TextTrimming = TextTrimming.CharacterEllipsis, Foreground = Res("BubbleInTextBrush"),
         });
+        if (!string.IsNullOrWhiteSpace(link.Summary))
+            words.Children.Add(new TextBlock { Text = link.Summary, FontSize = 12, MaxLines = 3,
+                TextTrimming = TextTrimming.CharacterEllipsis, TextWrapping = TextWrapping.Wrap });
         words.Children.Add(new TextBlock { Text = TextUtil.HostOf(link.Url), FontSize = 11.5, Foreground = Res("TextFillColorSecondaryBrush") });
         stack.Children.Add(words);
 

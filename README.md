@@ -117,6 +117,17 @@ for a new release. These local builds are unsigned.
   open it or choose Unhide Conversation.
 - Threads with bubbles for iMessage / SMS / RCS, group sender labels, photos (HEIC arrives as JPEG),
   file attachments, link cards, replies, tapbacks, edited and unsent markers, "Read" and "Delivered".
+- Play audio messages in the thread. Use the slider to seek. The waveform comes from decoded
+  audio. Small clips load when the row appears, larger ones when you press Play. Playback stops
+  when you leave the thread. Unsupported formats and recordings over 64 MiB of decoded audio
+  offer an external player. Right-click to open or save the original.
+- Sticker overlays follow the bubble as it resizes. Sticker reactions appear beside tapbacks.
+  Stickers without usable placement appear below the message. Try the Theo Marchetti thread
+  in demo mode for a short synth recording, a star sticker and a web link.
+- For links without a Messages card, choose **Load link preview** or enable **Settings > Privacy >
+  Automatically preview web links**. Loading contacts the site and possibly its image host from
+  your PC, exposing your IP address. Automatic fetching starts off. WinBlip previews up to three
+  additional public HTTP(S) links per message and keeps these cards in memory for 20 minutes.
 - Right-click a message: a tapback strip, Reply, Quote and reply, Copy (or Copy selection); on a
   photo Open, Copy image and Save as; on a link Open link and Copy link.
 - Sending text and files: Enter sends, Shift+Enter is a new line; paste an image, drop a file, or use
@@ -209,3 +220,6 @@ script can fetch a separate checkout.
 The emoji catalog and searchable aliases come from Blip's Unicode Emoji 18.0 and iamcal/emoji-data
 tables. See [Unicode License v3](third_party/blip/UNICODE-LICENSE.txt) and the
 [emoji-data MIT notice](third_party/blip/EMOJI-DATA-LICENSE.txt). Glyph support depends on the Windows font.
+
+Inline audio uses NAudio and Concentus. Web previews use Html Agility Pack.
+The [media library notices](third_party/Media-LICENSES.txt) ship with WinBlip.

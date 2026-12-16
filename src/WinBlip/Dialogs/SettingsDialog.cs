@@ -102,6 +102,8 @@ public sealed class SettingsDialog : ContentDialog
         panel.Children.Add(Toggle("Hide conversations Messages filed as spam", _draft.HideSpam, v => _draft.HideSpam = v));
         panel.Children.Add(Toggle("Hide unknown senders", _draft.HideUnknown, v => _draft.HideUnknown = v));
         panel.Children.Add(Note("These filters apply to conversations and message search."));
+        panel.Children.Add(Toggle("Automatically preview web links", _draft.AutoLinkPreviews, v => _draft.AutoLinkPreviews = v));
+        panel.Children.Add(Note("Fetching a preview shares your IP address with the site and its image host. Leave this off to load previews individually. Cards from Messages always appear."));
         panel = Section("Messages", "\uE8BD");
         panel.Children.Add(Toggle("Tapbacks (right-click a bubble)", _draft.Tapbacks, v => _draft.Tapbacks = v));
         panel.Children.Add(Toggle("Inline replies (right-click a bubble)", _draft.Replies, v => _draft.Replies = v));

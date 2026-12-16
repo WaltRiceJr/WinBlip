@@ -22,6 +22,8 @@ public sealed class MediaCache(BridgeClient bridge, string root)
     // Queries share the connection with these; never let a wall of photos starve them.
     private readonly SemaphoreSlim _slots = new(3, 3);
 
+    public WebPreviews Web { get; } = new();
+
     private string AvatarDir => Path.Combine(root, "avatars");
     private string MediaDir => Path.Combine(root, "media");
 
@@ -145,6 +147,7 @@ public sealed class MediaCache(BridgeClient bridge, string root)
     public void Clear()
     {
         _inflight.Clear();
+        Web.Clear();
         foreach (var dir in new[] { AvatarDir, MediaDir })
         {
             try { if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true); }
@@ -208,6 +211,7 @@ public sealed class MediaCache(BridgeClient bridge, string root)
     {
         "image/jpeg" => ".jpg", "image/png" => ".png", "image/gif" => ".gif", "image/webp" => ".webp",
         "video/mp4" => ".mp4", "video/quicktime" => ".mov", "audio/x-caf" => ".caf", "audio/mp4" or "audio/x-m4a" => ".m4a",
+        "audio/wav" or "audio/x-wav" => ".wav", "audio/ogg" => ".ogg", "audio/aac" => ".aac",
         "audio/mpeg" => ".mp3", "application/pdf" => ".pdf", "text/vcard" or "text/x-vcard" => ".vcf",
         _ => ".bin",
     };

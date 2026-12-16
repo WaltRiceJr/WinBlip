@@ -90,6 +90,16 @@ public sealed class DemoTransport : ITransport
 
         In("theo@example.com", At(60 * 72), "The synth arrived. It is enormous.");
         Out("theo@example.com", At(60 * 71), "Send a recording when it is plugged in", delivered: true);
+        In("theo@example.com", At(60 * 70 + 2), "https://example.com/");
+        In("theo@example.com", At(60 * 70 + 1), "", attachments:
+            [new WireAttachment { Id = "7004", Name = "Synth.wav", Mime = "audio/wav", Bytes = 192044 }]);
+        _messages[^1].Audio = true;
+        _messages[^1].Stickers = [new WireStickerOverlay
+        {
+            Guid = "demo-star", By = "Theo", Placement = new(0.88, 0.22, 1, -0.22),
+            Attachment = new WireAttachment { Id = "7005", Name = "Star.png", Mime = "image/png",
+                Sticker = JsonSerializer.SerializeToElement(new { label = "Star" }) }
+        }];
         In("theo@example.com", At(60 * 70), "🎹🎶");
 
         In("chat100000000000000002", At(60 * 96), "Sunday lunch at ours?", from: "+15555550104", service: "SMS");
@@ -270,6 +280,8 @@ public sealed class DemoTransport : ITransport
                 {
                     "7001" => new ExecResult(0, Png.Landscape(960, 720, 0xFF4F86C6, 0xFF2E5D34), ""),
                     "7002" => new ExecResult(0, Png.Landscape(600, 314, 0xFFE9A15B, 0xFF5B4636), ""),
+                    "7004" => new ExecResult(0, Synth(), ""),
+                    "7005" => new ExecResult(0, Png.Star(), ""),
                     "7003" => Text("%PDF-1.4\n% demo itinerary\n"),
                     _ => Fail(1, "error: no such visible attachment"),
                 };
@@ -459,7 +471,25 @@ public sealed class DemoTransport : ITransport
 
     // ---------------------------------------------------------------- invented pictures
 
-    /// <summary>A minimal PNG encoder, so the demo has photos without shipping any.</summary>
+    private static byte[] Synth()
+    {
+        using var buffer = new MemoryStream();
+        using var writer = new BinaryWriter(buffer);
+        const int rate = 16000, samples = rate * 6;
+        writer.Write("RIFF"u8); writer.Write(36 + samples * 2); writer.Write("WAVEfmt "u8);
+        writer.Write(16); writer.Write((short)1); writer.Write((short)1);
+        writer.Write(rate); writer.Write(rate * 2); writer.Write((short)2); writer.Write((short)16);
+        writer.Write("data"u8); writer.Write(samples * 2);
+        double[] notes = [261.63, 329.63, 392, 493.88, 440, 392, 329.63, 293.66];
+        for (int i = 0; i < samples; i++)
+        {
+            double t = (double)i / rate, phase = t % 0.75;
+            double tone = Math.Sin(Math.Tau * notes[(int)(t / 0.75)] * phase);
+            writer.Write((short)(7000 * tone * Math.Min(1, phase * 60) * Math.Exp(-5 * phase)));
+        }
+        return buffer.ToArray();
+    }
+
     private static class Png
     {
         public static byte[] Landscape(int w, int h, uint sky, uint ground)
@@ -511,7 +541,24 @@ public sealed class DemoTransport : ITransport
 
         private static uint Shade(uint c, double f) => Mix(0xFF000000, c, Math.Clamp(f, 0, 1));
 
-        private static byte[] Encode(int w, int h, byte[] rgb)
+        public static byte[] Star()
+        {
+            var pixels = new byte[128 * 128 * 4];
+            for (int i = 0; i < 128 * 128; i++)
+            {
+                double x = i % 128 - 64, y = i / 128 - 64;
+                double radius = 45 + 15 * Math.Cos(5 * Math.Atan2(x, -y));
+                double edge = Math.Sqrt(x * x + y * y) - radius;
+                if (edge > 3) continue;
+                pixels[i * 4] = 255;
+                pixels[i * 4 + 1] = (byte)(edge > 0 ? 255 : 187 - y / 2);
+                pixels[i * 4 + 2] = (byte)(edge > 0 ? 255 : 30);
+                pixels[i * 4 + 3] = 255;
+            }
+            return Encode(128, 128, pixels, 4);
+        }
+
+        private static byte[] Encode(int w, int h, byte[] rgb, int channels = 3)
         {
             using var raw = new MemoryStream();
             using (var z = new ZLibStream(raw, CompressionLevel.Fastest, leaveOpen: true))
@@ -519,14 +566,14 @@ public sealed class DemoTransport : ITransport
                 for (var y = 0; y < h; y++)
                 {
                     z.WriteByte(0);                              // filter: none
-                    z.Write(rgb, y * w * 3, w * 3);
+                    z.Write(rgb, y * w * channels, w * channels);
                 }
             }
             using var png = new MemoryStream();
             png.Write([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
             var ihdr = new byte[13];
             WriteBe(ihdr, 0, (uint)w); WriteBe(ihdr, 4, (uint)h);
-            ihdr[8] = 8; ihdr[9] = 2;                            // 8-bit RGB
+            ihdr[8] = 8; ihdr[9] = (byte)(channels == 4 ? 6 : 2);                            // 8-bit RGB
             Chunk(png, "IHDR", ihdr);
             Chunk(png, "IDAT", raw.ToArray());
             Chunk(png, "IEND", []);

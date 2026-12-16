@@ -55,6 +55,7 @@ public sealed class ThreadItem
     public bool Sms { get; init; }
     public IReadOnlyList<TapbackSummary> Tapbacks { get; init; } = [];
     public IReadOnlyList<WireAttachment> Attachments { get; init; } = [];
+    public IReadOnlyList<WireStickerOverlay> Stickers { get; init; } = [];
     public WireLink? Link { get; init; }
     public string ReplyQuote { get; init; } = "";
     public DateTime? Time { get; init; }
@@ -175,12 +176,17 @@ public static class ThreadLayout
             if (quote.Length > 0) quote = (r.FromMe ? "You: " : "") + quote;
         }
 
+        var stickers = tombstone ? [] : (m.Stickers ?? [])
+            .Where(s => s.Attachment is { IsSticker: true })
+            .DistinctBy(s => (s.Guid, s.Attachment!.Id)).Take(24).ToList();
         var big = !tombstone && attachments.Count == 0 && link is null ? TextUtil.EmojiOnlyCount(text) : 0;
         var sig = new StringBuilder()
             .Append(m.Id).Append('|').Append(text).Append('|').Append(first).Append(last).Append('|')
             .Append(sender).Append('|').Append(caption).Append('|').Append(quote).Append('|')
             .Append(string.Join(",", tapbacks.Select(t => $"{t.Emoji}{t.Count}{t.Mine}"))).Append('|')
-            .Append(string.Join(",", attachments.Select(a => a.Id))).Append('|')
+            .Append(string.Join(",", attachments.Select(a => $"{a.Id}:{a.Mime}:{a.Sticker}"))).Append('|').Append(m.Audio)
+            .Append(string.Join(",", stickers.Select(s => $"{s.Guid}:{s.Attachment!.Id}:{s.Part}:{s.Reaction}:{s.Placement}:{s.By}:{s.FromMe}:{s.Attachment.Sticker}")))
+            .Append('|').Append(link?.Summary).Append('|')
             .Append(link?.Url).Append(link?.Title).Append(link?.ImageId).Append('|').Append(m.Service)
             .ToString();
 
@@ -201,6 +207,7 @@ public static class ThreadLayout
             Sms = ConversationBuilder.NormalizeService(m.Service) == "SMS",
             Tapbacks = tapbacks,
             Attachments = attachments,
+            Stickers = stickers,
             Link = link,
             ReplyQuote = quote,
             Time = time,
