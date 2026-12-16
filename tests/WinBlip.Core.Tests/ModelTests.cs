@@ -1,11 +1,38 @@
 using WinBlip.Core.Bridge;
 using WinBlip.Core.Model;
+using WinBlip.Core.Services;
 using WinBlip.Core.Wire;
 
 namespace WinBlip.Core.Tests;
 
+public class SidebarTests
+{
+    [Fact]
+    public void Narrowing_the_window_preserves_the_preferred_width()
+    {
+        var state = new AppState();
+        Assert.Equal(320, state.SidebarWidth);
+        Assert.False(state.SidebarCollapsed);
+        state.SidebarWidth = 480;
+        Assert.Equal(310, AppState.FitSidebar(state.SidebarWidth, 680));
+        Assert.Equal(480, AppState.FitSidebar(state.SidebarWidth, 1100));
+        Assert.Equal(230, AppState.FitSidebar(0, 540));
+        Assert.Equal(600, AppState.FitSidebar(950, 1600));
+    }
+}
+
 public class TextUtilTests
 {
+    [Theory]
+    [InlineData("_$!<Mobile>!$_", "  (Mobile)")]
+    [InlineData(" _$!<Home>!$_ ", "  (Home)")]
+    [InlineData("_$!<iPhone>!$_", "  (iPhone)")]
+    [InlineData("Work <desk>", "  (Work <desk>)")]
+    [InlineData("_$!<>!$_", "")]
+    [InlineData(null, "")]
+    public void Contact_labels_hide_Apple_markers(string? label, string expected) =>
+        Assert.Equal(expected, TextUtil.ContactLabelSuffix(label));
+
     [Theory]
     [InlineData("chat123456789", true)]
     [InlineData("0123456789abcdef0123456789ABCDEF", true)]

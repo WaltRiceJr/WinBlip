@@ -67,6 +67,15 @@ public class RealBridgeTests
     }
 
     [RealBridgeFact]
+    public async Task Message_search_reads_its_query_from_stdin_and_respects_chat_scope()
+    {
+        await using var bridge = new BridgeClient(RealBridge.Transport());
+        Assert.Equal(Alice, Assert.Single(await bridge.SearchAsync("Unread two")).Chat);
+        Assert.Empty(await bridge.SearchAsync("Unread two", Group));
+        Assert.Equal(107, Assert.Single(await bridge.SearchAsync("Unread two", Alice)).Id);
+    }
+
+    [RealBridgeFact]
     public async Task The_inbox_reads_as_messages_shows_it()
     {
         await using var bridge = new BridgeClient(RealBridge.Transport());

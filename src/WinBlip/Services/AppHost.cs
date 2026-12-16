@@ -70,7 +70,7 @@ public sealed class AppHost
                 });
             var bridge = new BridgeClient(transport, () => new BridgeFilters(Settings.HideSpam, Settings.HideUnknown));
             Media = new MediaCache(bridge, CacheDir);
-            Session = new BlipSession(bridge, _stateStore, State);
+            Session = new BlipSession(bridge, _stateStore, State, Demo ? "demo" : $"{Settings.User}@{Settings.Host}:{Settings.Port}");
         }
         SessionChanged?.Invoke();
         Session?.Start();

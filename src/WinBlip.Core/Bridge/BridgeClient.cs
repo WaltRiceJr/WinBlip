@@ -50,6 +50,27 @@ public sealed class BridgeClient(ITransport transport, Func<BridgeFilters>? filt
     public Task<List<WireMessage>> ThreadAsync(string chat, int limit, CancellationToken ct = default) =>
         QueryAsync<List<WireMessage>>(["--json", "--rich", "thread", "--chat", chat, limit.ToString()], TimeSpan.FromSeconds(30), ct);
 
+    // Search owns stdin, so it cannot share the framed serve channel.
+    public async Task<List<WireMessage>> SearchAsync(string query, string? chat = null, CancellationToken ct = default)
+    {
+        query = query.Trim();
+        if (query.Length == 0) return [];
+        List<string> args = [.. FilterFlags(), "--json", "search", "--stdin", "100"];
+        if (!string.IsNullOrEmpty(chat)) args.AddRange(["--chat", chat]);
+        var result = await transport.ExecAsync("imsg", args, Encoding.UTF8.GetBytes(query), TimeSpan.FromSeconds(45), ct).ConfigureAwait(false);
+        if (!result.Ok) throw new BridgeToolException(result.ErrorLine("Message search failed"), result.ExitCode);
+        return WireJson.Parse<List<WireMessage>>(result.Stdout)
+            .Where(m => m.Tapback != true && m.Retracted != true && !string.IsNullOrEmpty(m.Chat)
+                && m.Text?.Contains(query, StringComparison.OrdinalIgnoreCase) == true).ToList();
+    }
+
+    public async Task UnsendAsync(string guid, CancellationToken ct = default)
+    {
+        var result = await transport.ExecAsync("imsg-unsend", ["--guid", guid, "--yes"], default,
+            TimeSpan.FromSeconds(90), ct).ConfigureAwait(false);
+        if (!result.Ok) throw new BridgeToolException(result.ErrorLine("Undo Send failed"), result.ExitCode);
+    }
+
     public async Task<List<WireContact>> FindContactsAsync(string query, CancellationToken ct = default)
     {
         var r = await transport.ExecAsync("contacts", ["--json", "find", query, "12"], default, TimeSpan.FromSeconds(15), ct).ConfigureAwait(false);

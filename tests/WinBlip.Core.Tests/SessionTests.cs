@@ -129,9 +129,8 @@ public class SessionTests : IAsyncLifetime
 
         await _session.MarkUnreadAsync(jonas);
         Assert.True(_session.Conversations.Single(c => c.Id == jonas.Id).Unread > 0);
-        Assert.Contains(jonas.Id, new JsonStore<AppState>(Path.Combine(_dir, "state.json")).Load().LocalUnread);
-        // The Mac was told too: its own count says so once the read mark here is out of the way.
-        await Until(() => _session.Conversations.Single(c => c.Id == jonas.Id).Unread > 0 ? "ok" : null);
+        Assert.True((await _session.Bridge.ReadStateAsync()).Chats.Single(r => r.Chat == jonas.Id).Unread > 0);
+        Assert.DoesNotContain(jonas.Id, new JsonStore<AppState>(Path.Combine(_dir, "state.json")).Load().LocalUnread);
 
         await _session.MarkReadEverywhereAsync(_session.Conversations.Single(c => c.Id == jonas.Id));
         Assert.Equal(0, _session.Conversations.Single(c => c.Id == jonas.Id).Unread);
@@ -139,10 +138,95 @@ public class SessionTests : IAsyncLifetime
         Assert.Equal(0, _session.Conversations.Single(c => c.Id == jonas.Id).Unread);
         Assert.DoesNotContain(jonas.Id, new JsonStore<AppState>(Path.Combine(_dir, "state.json")).Load().LocalUnread);
 
-        // A group can only be marked here; nothing is asked of the Mac.
+        // Groups also round-trip through the bridge.
         var group = _session.Conversations.First(c => c.IsGroup && c.Unread == 0);
         await _session.MarkUnreadAsync(group);
         Assert.True(_session.Conversations.Single(c => c.Id == group.Id).Unread > 0);
+        Assert.True((await _session.Bridge.ReadStateAsync()).Chats.Single(r => r.Chat == group.Id).Unread > 0);
+        await _session.MarkReadEverywhereAsync(group);
+        Assert.Equal(0, (await _session.Bridge.ReadStateAsync()).Chats.Single(r => r.Chat == group.Id).Unread);
+    }
+
+    [Fact]
+    public async Task Reading_on_another_device_clears_a_confirmed_manual_unread()
+    {
+        var jonas = (await StartedAsync()).Single(c => c.Title == "Jonas Lindqvist");
+        await _session.MarkUnreadAsync(jonas);
+        await _session.Bridge.MarkChatReadAsync(jonas.Id, null);
+        _session.RequestRefresh();
+        await Until(() => _session.Conversations.Single(c => c.Id == jonas.Id).Unread == 0 ? "read" : null);
+    }
+
+    [Fact]
+    public async Task Stale_reads_do_not_clear_a_more_recent_delivery()
+    {
+        var maya = (await StartedAsync())[0];
+        var seen = (await _session.LoadThreadAsync(maya, 80)).Last(m => !m.FromMe).Ts;
+        _demo.Receive(maya.Id, "A newer delivery");
+        await Until(() => _session.Conversations.First(c => c.Id == maya.Id).Preview.Contains("newer delivery") ? "ok" : null);
+        _session.MarkRead(maya, seen, true);
+        await Until(() => _session.State.PendingReads.Length == 0 ? "done" : null);
+        Assert.True(_session.Conversations.First(c => c.Id == maya.Id).Unread > 0);
+        Assert.True((await _session.Bridge.ReadStateAsync()).Chats.Single(c => c.Chat == maya.Id).Unread > 0);
+    }
+
+    [Fact]
+    public async Task A_failed_read_is_durable_and_retried_after_reconnection()
+    {
+        var maya = (await StartedAsync())[0];
+        _demo.Offline = true;
+        await Assert.ThrowsAsync<BridgeOfflineException>(() => _session.MarkReadEverywhereAsync(maya));
+        var saved = new JsonStore<AppState>(Path.Combine(_dir, "state.json")).Load();
+        var job = Assert.Single(saved.PendingReads);
+        Assert.Equal(maya.Id, job.Chat);
+        Assert.False(string.IsNullOrEmpty(job.Through));
+        _demo.Offline = false;
+        await Task.Delay(2100);
+        _session.RequestRefresh();
+        await Until(() => _session.State.PendingReads.Length == 0 ? "done" : null);
+        Assert.Equal(0, (await _session.Bridge.ReadStateAsync()).Chats.Single(c => c.Chat == maya.Id).Unread);
+    }
+
+    [Fact]
+    public async Task Search_finds_old_text_scopes_to_a_chat_and_excludes_withdrawn_messages()
+    {
+        var list = await StartedAsync();
+        var maya = list[0];
+        var bridge = _session.Bridge;
+        Assert.Equal(maya.Id, Assert.Single(await bridge.SearchAsync("FORECAST")).Chat);
+        Assert.Empty(await bridge.SearchAsync("forecast", list[1].Id));
+        await bridge.SendTextAsync(new SendTarget(maya.Id, null), "unique draft 42");
+        var hit = Assert.Single(await bridge.SearchAsync("unique draft", maya.Id));
+        await bridge.UnsendAsync((await bridge.ThreadAsync(maya.Id, 30)).Single(m => m.Id == hit.Id).Guid!);
+        Assert.Empty(await bridge.SearchAsync("unique draft"));
+        Assert.True((await bridge.ThreadAsync(maya.Id, 30)).Single(m => m.Id == hit.Id).Retracted);
+    }
+
+    [Fact]
+    public void Undo_requires_a_recent_direct_plain_outgoing_imessage()
+    {
+        var now = new DateTime(2026, 4, 4, 12, 0, 0, DateTimeKind.Utc);
+        var message = new Wire.WireMessage { Guid = "test", FromMe = true, Service = "iMessage", Ts = TextUtil.FormatTs(now) };
+        var item = new ThreadItem { Key = "1", Message = message, Text = "hello" };
+        Assert.True(MessageActions.CanUnsend(item, false, now.AddSeconds(119)));
+        Assert.False(MessageActions.CanUnsend(item, false, now.AddSeconds(120)));
+        Assert.False(MessageActions.CanUnsend(item, true, now));
+        message.Service = "SMS";
+        Assert.False(MessageActions.CanUnsend(item, false, now));
+        message.Service = "iMessage";
+        message.FromMe = false;
+        Assert.False(MessageActions.CanUnsend(item, false, now));
+        message.FromMe = true;
+        message.Attachments = [new()];
+        Assert.False(MessageActions.CanUnsend(item, false, now));
+    }
+
+    [Fact]
+    public void Emoji_search_accepts_names_and_shortcodes()
+    {
+        Assert.True(EmojiCatalog.All.Count > 3000);
+        Assert.Equal("\U0001F389", EmojiCatalog.Find(":tada:").First().Glyph);
+        Assert.Contains(EmojiCatalog.Find("joy tears"), e => e.Glyph == "\U0001F602");
     }
 
     [Fact]

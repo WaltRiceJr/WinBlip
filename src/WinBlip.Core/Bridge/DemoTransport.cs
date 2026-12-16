@@ -155,7 +155,12 @@ public sealed class DemoTransport : ITransport
             return tool switch
             {
                 "ping" => Text("pong\n"),
+                "imsg" when args.Contains("search") => Json(_messages.AsEnumerable().Reverse()
+                    .Where(m => (Value(args, "--chat") is not { } chat || m.Chat == chat)
+                        && m.Text?.Contains(Encoding.UTF8.GetString(stdin.Span), StringComparison.OrdinalIgnoreCase) == true)
+                    .Take(100).Select(Plain).ToList()),
                 "imsg" => Imsg(args),
+                "imsg-unsend" => Unsend(args),
                 "imsg-send" => Send(args, stdin.ToArray()),
                 "imsg-read" => Read(args),
                 "imsg-react" => React(args),
@@ -368,14 +373,27 @@ public sealed class DemoTransport : ITransport
         return Text("sent\n");
     }
 
+    private ExecResult Unsend(IReadOnlyList<string> args)
+    {
+        var message = _messages.FirstOrDefault(m => m.Guid == Value(args, "--guid"));
+        if (!args.Contains("--yes") || message is not { FromMe: true, Service: "iMessage" }
+            || TextUtil.IsGroupId(message.Chat) || message.Attachments?.Count > 0
+            || TextUtil.ParseTs(message.Ts) is not { } sent || DateTime.UtcNow - sent.ToUniversalTime() >= TimeSpan.FromMinutes(2))
+            return Fail(64, "This message cannot be withdrawn.");
+        message.Retracted = true;
+        message.Text = "";
+        Tick();
+        return Text("ok");
+    }
+
     private ExecResult Read(IReadOnlyList<string> args)
     {
         var chat = Value(args, "--chat");
         if (args.Count == 2 && args[0] is "--pin" or "--unpin" or "--mute" or "--unmute" or "--unread")
         {
-            // Like the real tool: one-to-one conversations only, and the handle must exist.
+            // Only unread supports groups among these actions.
             var handle = args[1];
-            if (TextUtil.IsGroupId(handle) || !_messages.Any(m => m.Chat == handle))
+            if ((args[0] != "--unread" && TextUtil.IsGroupId(handle)) || !_messages.Any(m => m.Chat == handle))
                 return Fail(1, $"imsg-read: no one-to-one conversation with {handle}");
             switch (args[0])
             {
@@ -390,6 +408,8 @@ public sealed class DemoTransport : ITransport
             _ = Task.Run(async () => { await Task.Delay(150).ConfigureAwait(false); Tick(); });
             return Text("ok\n");
         }
+        if (Value(args, "--through") is { } through && _messages.Any(m => m.Chat == chat && !m.FromMe && string.CompareOrdinal(m.Ts, through) > 0))
+            return Fail(75, "A newer message arrived.");
         foreach (var m in _messages.Where(m => !m.FromMe && (args.Contains("--all") || m.Chat == chat))) m.Read = true;
         _ = Task.Run(async () => { await Task.Delay(150).ConfigureAwait(false); Tick(); });
         return Text("ok\n");

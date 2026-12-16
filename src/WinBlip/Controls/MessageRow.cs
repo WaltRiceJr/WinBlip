@@ -19,6 +19,8 @@ public interface IMessageRowHost
     MediaCache? Media { get; }
     bool IsGroup { get; }
     bool TapbacksEnabled { get; }
+    bool UnsendEnabled { get; }
+    void Unsend(ThreadItem item);
     bool RepliesEnabled { get; }
     void React(ThreadItem item, string tapback, bool remove);
     void BeginReply(ThreadItem item);
@@ -550,6 +552,8 @@ public sealed class MessageRow : UserControl
             Rule();
         }
 
+        if (host.UnsendEnabled && MessageActions.CanUnsend(item, host.IsGroup, DateTime.UtcNow))
+            Add("Undo Send", "\uE7A7", () => host.Unsend(item));
         var canReply = MessageActions.CanReply(item, host.IsGroup);
         if (canReply && host.RepliesEnabled) Add("Reply", "", () => host.BeginReply(item));
         if (item.Pending is null && MessageActions.QuoteText(item).Length > 0) Add("Quote and reply", "", () => host.Quote(item));

@@ -44,6 +44,15 @@ public static class MessageActions
         return item.Attachments.Count == 1 && text.Length == 0 && item.Attachments[0] is { IsSticker: false, IsImage: true };
     }
 
+    public static bool CanUnsend(ThreadItem item, bool group, DateTime nowUtc)
+    {
+        if (!CanReply(item, group) || item.Message is not { FromMe: true, Service: "iMessage" } m
+            || m.Error is > 0 || m.Attachments?.Count > 0 || m.Tapback == true
+            || item.Text.Contains("://") || item.Text.Contains("www.", StringComparison.OrdinalIgnoreCase)
+            || TextUtil.ParseTs(m.Ts) is not { } sent) return false;
+        return (nowUtc - sent.ToUniversalTime()).TotalSeconds is > -60 and < 120;
+    }
+
     /// <summary>The first link in a piece of text, for "Copy link".</summary>
     public static string? FirstUrl(string text) => TextUtil.Linkify(text).FirstOrDefault(s => s.Url is not null).Url;
 }

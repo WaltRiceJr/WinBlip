@@ -17,7 +17,7 @@ public sealed record InboundNotice(string ConversationId, string Title, string S
 /// refreshes on every ping (and on a slow timer as a safety net), reconnects with
 /// backoff. Events fire on pool threads; the UI marshals.
 /// </summary>
-public sealed class BlipSession : IAsyncDisposable
+public sealed partial class BlipSession : IAsyncDisposable
 {
     private const int RecentWindow = 80;
     private static readonly TimeSpan PollWithPush = TimeSpan.FromSeconds(60);
@@ -42,11 +42,13 @@ public sealed class BlipSession : IAsyncDisposable
     private volatile bool _push;
     private Task? _loop;
 
-    public BlipSession(BridgeClient bridge, JsonStore<AppState> stateStore, AppState state)
+    public BlipSession(BridgeClient bridge, JsonStore<AppState> stateStore, AppState state, string account = "")
     {
         _bridge = bridge;
         _stateStore = stateStore;
         _state = state;
+        _account = account;
+        _lifetime = _stop.Token;
     }
 
     public BridgeClient Bridge => _bridge;
@@ -190,6 +192,7 @@ public sealed class BlipSession : IAsyncDisposable
         ConversationsChanged?.Invoke(list);
         Announce(recent, list);
         Refreshed?.Invoke();
+        if (readTask.Result is not null) RetryPendingReads();
     }
 
     private async Task<WireReadState?> ReadStateOrNullAsync(CancellationToken ct)
@@ -229,81 +232,16 @@ public sealed class BlipSession : IAsyncDisposable
 
     // ---------------------------------------------------------------- what the UI asks for
 
+    public async Task<Conversation?> ResolveConversationAsync(string chat)
+    {
+        var chats = await _bridge.ChatsAsync(10000, _stop.Token).ConfigureAwait(false);
+        lock (_gate)
+            return ConversationBuilder.Build(chats, _groups, _readState, _state.ReadMarks, _names, _state.LocalUnread)
+                .FirstOrDefault(c => c.Matches(chat));
+    }
+
     public Task<List<WireMessage>> LoadThreadAsync(Conversation c, int limit, CancellationToken ct = default) =>
         _bridge.ThreadAsync(c.Id, limit, ct);
-
-    /// <summary>
-    /// The user has seen this conversation here: clear its dot. Nothing is sent to the Mac
-    /// unless <paramref name="pushToMac"/>, so no read receipt goes out by default.
-    /// </summary>
-    public void MarkRead(Conversation c, string newestInboundTs, bool pushToMac)
-    {
-        List<Conversation> list;
-        lock (_gate)
-        {
-            var wasMarkedUnread = _state.LocalUnread.Remove(c.Id);
-            var latest = _readState?.Chats.FirstOrDefault(r => c.Matches(r.Chat))?.Latest ?? "";
-            var mark = string.CompareOrdinal(latest, newestInboundTs) > 0 ? latest : newestInboundTs;
-            var old = _state.ReadMarks.GetValueOrDefault(c.Id);
-            var moves = mark.Length > 0 && (old is null || string.CompareOrdinal(mark, old) > 0);
-            if (!wasMarkedUnread && !moves && (mark.Length == 0 || c.Unread == 0)) return;
-            if (moves) _state.ReadMarks[c.Id] = mark;
-            list = Rebuild();
-        }
-        _stateStore.Save(_state);
-        ConversationsChanged?.Invoke(list);
-        if (pushToMac && c.Unread > 0)
-            _ = Task.Run(async () =>
-            {
-                try { await _bridge.MarkChatReadAsync(c.Id, newestInboundTs.Length > 0 ? newestInboundTs : null).ConfigureAwait(false); }
-                catch (Exception) { /* best effort: the local mark already cleared the dot */ }
-            });
-    }
-
-    /// <summary>Clear every dot here, and ask Messages on the Mac to mark everything read (which syncs to the phone).</summary>
-    public async Task MarkAllReadAsync()
-    {
-        List<Conversation> list;
-        lock (_gate)
-        {
-            foreach (var r in _readState?.Chats ?? [])
-                if (r.Unread > 0 && r.Latest is { Length: > 0 } latest) _state.ReadMarks[r.Chat] = latest;
-            _state.LocalUnread.Clear();
-            list = Rebuild();
-        }
-        _stateStore.Save(_state);
-        ConversationsChanged?.Invoke(list);
-        await _bridge.MarkAllReadAsync().ConfigureAwait(false);
-        RequestRefresh();
-    }
-
-    /// <summary>
-    /// "Mark as Read" from the conversation's menu: clear the dot here and, for a one-to-one
-    /// conversation the Mac still counts as unread, have Messages mark it read too.
-    /// Throws when the Mac did not confirm; the dot here is cleared either way.
-    /// </summary>
-    public async Task MarkReadEverywhereAsync(Conversation c)
-    {
-        bool unreadOnMac;
-        lock (_gate) unreadOnMac = _readState?.Chats.FirstOrDefault(r => c.Matches(r.Chat))?.Unread > 0;
-        MarkRead(c, "", pushToMac: false);
-        if (!c.IsDirect || !unreadOnMac) return;
-        await _bridge.MarkChatReadAsync(c.Id, null).ConfigureAwait(false);
-        RequestRefresh();
-    }
-
-    /// <summary>
-    /// "Mark as Unread": the dot comes back here at once, then Messages on the Mac is told
-    /// (which syncs to the phone). Throws when the Mac did not confirm; the dot here stays.
-    /// </summary>
-    public async Task MarkUnreadAsync(Conversation c)
-    {
-        Publish(() => _state.LocalUnread.Add(c.Id));
-        _stateStore.Save(_state);
-        if (!c.IsDirect) return;
-        await _bridge.MarkChatUnreadAsync(c.Id).ConfigureAwait(false);
-        RequestRefresh();
-    }
 
     /// <summary>
     /// Hide a conversation on this machine only, or bring it back. Nothing is told to the Mac.
@@ -397,6 +335,7 @@ public sealed class BlipSession : IAsyncDisposable
         {
             try { await _loop.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false); } catch { }
         }
+        if (await _readLock.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false)) _readLock.Release();
         await _bridge.DisposeAsync().ConfigureAwait(false);
         _stop.Dispose();
     }

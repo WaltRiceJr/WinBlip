@@ -36,6 +36,7 @@ public sealed class AppSettings
     public bool HideUnknown { get; set; }
     /// <summary>Tapbacks drive Messages' own buttons through Accessibility on the Mac: opt-in, as in Blip.</summary>
     public bool Tapbacks { get; set; }
+    public bool Unsend { get; set; }
     public bool Replies { get; set; }
     /// <summary>Also mark a conversation read on the Mac when it is opened here (raises Messages there).</summary>
     public bool PushReadOnOpen { get; set; }
@@ -64,12 +65,22 @@ public sealed class AppState
 {
     /// <summary>chat id to the newest inbound stamp the user has seen here.</summary>
     public Dictionary<string, string> ReadMarks { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public PendingRead[] PendingReads { get; set; } = [];
     /// <summary>Conversations the user marked unread here; opening one clears it.</summary>
     public HashSet<string> LocalUnread { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>Conversations hidden here, each with the stamp of its newest message at the time. Anything newer brings it back.</summary>
     public Dictionary<string, string> Hidden { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public int WindowWidth { get; set; } = 1040;
     public int WindowHeight { get; set; } = 720;
+    public const double DefaultSidebarWidth = 320;
+    public const double MinimumSidebarWidth = 230;
+    public const double MinimumThreadWidth = 360;
+    public double SidebarWidth { get; set; } = DefaultSidebarWidth;
+    public bool SidebarCollapsed { get; set; }
+
+    // Keep the preferred width when a smaller window temporarily limits the sidebar.
+    public static double FitSidebar(double preferred, double available) =>
+        Math.Clamp(preferred, MinimumSidebarWidth, Math.Clamp(available - MinimumThreadWidth - 10, MinimumSidebarWidth, 600));
     public string LastConversation { get; set; } = "";
 }
 

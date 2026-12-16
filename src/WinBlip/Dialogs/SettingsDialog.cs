@@ -21,7 +21,7 @@ public sealed class SettingsDialog : ContentDialog
     /// <summary>The edited settings, valid after the dialog closes with Primary.</summary>
     public AppSettings Result => _draft;
 
-    public SettingsDialog(AppHost host)
+    public SettingsDialog(AppHost host, bool showMessages = false)
     {
         _host = host;
         _draft = host.Settings.Clone();
@@ -31,9 +31,39 @@ public sealed class SettingsDialog : ContentDialog
         DefaultButton = ContentDialogButton.Primary;
         Style = (Style)Application.Current.Resources["DefaultContentDialogStyle"];
 
-        var panel = new StackPanel { Spacing = 10, Width = 440 };
+        Resources["ContentDialogMaxWidth"] = 800d;
+        Resources["ContentDialogMaxHeight"] = 740d;
+        var layout = new Grid { ColumnSpacing = 18, RowSpacing = 10 };
+        layout.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        layout.ColumnDefinitions.Add(new ColumnDefinition());
+        layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        layout.RowDefinitions.Add(new RowDefinition());
+        var sidebar = new ListView { Width = 172, SelectionMode = ListViewSelectionMode.Single };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(sidebar, "Settings sections");
+        var compact = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(compact, "Settings section");
+        Grid.SetColumnSpan(compact, 2);
+        Grid.SetRow(sidebar, 1);
+        var pages = new Grid();
+        Grid.SetRow(pages, 1);
+        layout.Children.Add(sidebar);
+        layout.Children.Add(compact);
+        layout.Children.Add(pages);
 
-        panel.Children.Add(Heading("Mac"));
+        StackPanel Section(string name, string glyph)
+        {
+            var entry = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
+            entry.Children.Add(new FontIcon { Glyph = glyph, FontSize = 16 });
+            entry.Children.Add(new TextBlock { Text = name });
+            sidebar.Items.Add(entry);
+            compact.Items.Add(name);
+            var page = new StackPanel { Spacing = 12, Padding = new Thickness(0, 0, 16, 12) };
+            page.Children.Add(Heading(name));
+            pages.Children.Add(new ScrollViewer { Content = page, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
+            return page;
+        }
+
+        var panel = Section("Connection", "\uE774");
         if (host.Demo)
             panel.Children.Add(Note("This is the demo: the conversations are invented and the connection settings are not used."));
         _hostBox = new TextBox { Header = "Address", PlaceholderText = "my-mac.local, a Tailscale name, or an IP", Text = _draft.Host };
@@ -63,21 +93,24 @@ public sealed class SettingsDialog : ContentDialog
         panel.Children.Add(forget);
         ShowFingerprint();
 
-        panel.Children.Add(Heading("Notifications"));
+        panel = Section("Notifications", "\uEA8F");
         panel.Children.Add(Toggle("Show a notification for new messages", _draft.Notifications, v => _draft.Notifications = v));
         panel.Children.Add(Toggle("Include the message text", _draft.NotificationPreview, v => _draft.NotificationPreview = v));
         panel.Children.Add(Toggle("Keep running in the notification area when the window is closed", _draft.CloseToTray, v => _draft.CloseToTray = v));
 
-        panel.Children.Add(Heading("Messages"));
+        panel = Section("Privacy", "\uE72E");
         panel.Children.Add(Toggle("Hide conversations Messages filed as spam", _draft.HideSpam, v => _draft.HideSpam = v));
         panel.Children.Add(Toggle("Hide unknown senders", _draft.HideUnknown, v => _draft.HideUnknown = v));
+        panel.Children.Add(Note("These filters apply to conversations and message search."));
+        panel = Section("Messages", "\uE8BD");
         panel.Children.Add(Toggle("Tapbacks (right-click a bubble)", _draft.Tapbacks, v => _draft.Tapbacks = v));
         panel.Children.Add(Toggle("Inline replies (right-click a bubble)", _draft.Replies, v => _draft.Replies = v));
-        panel.Children.Add(Note("Tapbacks and replies press Messages' own buttons on the Mac through Accessibility. They take a few seconds and briefly bring Messages forward there."));
+        panel.Children.Add(Toggle("Undo Send (direct iMessage text, within two minutes)", _draft.Unsend, v => _draft.Unsend = v));
+        panel.Children.Add(Note("Tapbacks, replies and Undo Send press Messages' own buttons on the Mac through Accessibility. They take a few seconds and briefly bring Messages forward there."));
         panel.Children.Add(Toggle("Mark a conversation read on the Mac when I open it here", _draft.PushReadOnOpen, v => _draft.PushReadOnOpen = v));
         panel.Children.Add(Note("Off: opening a conversation clears its dot on this PC only, and no read receipt is sent. On: Messages on the Mac opens the conversation, which syncs to your phone and sends a receipt if you have receipts enabled."));
 
-        panel.Children.Add(Heading("Storage"));
+        panel = Section("Storage", "\uEDA2");
         _cacheSize = Note("");
         var clear = new Button { Content = "Clear cached photos and attachments" };
         clear.Click += (_, _) => { host.Media?.Clear(); ShowCacheSize(); };
@@ -85,7 +118,31 @@ public sealed class SettingsDialog : ContentDialog
         panel.Children.Add(clear);
         ShowCacheSize();
 
-        Content = new ScrollViewer { Content = panel, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Padding = new Thickness(0, 0, 14, 0) };
+        sidebar.SelectionChanged += (_, _) =>
+        {
+            if (sidebar.SelectedIndex < 0) return;
+            compact.SelectedIndex = sidebar.SelectedIndex;
+            for (int i = 0; i < pages.Children.Count; i++)
+                pages.Children[i].Visibility = i == sidebar.SelectedIndex ? Visibility.Visible : Visibility.Collapsed;
+        };
+        compact.SelectionChanged += (_, _) => sidebar.SelectedIndex = compact.SelectedIndex;
+        sidebar.SelectedIndex = showMessages ? compact.Items.IndexOf("Messages") : 0;
+        void Resize()
+        {
+            if (XamlRoot is null) return;
+            layout.Width = Math.Clamp(XamlRoot.Size.Width - 100, 220, 690);
+            layout.Height = Math.Clamp(XamlRoot.Size.Height - 220, 160, 470);
+            var narrow = layout.Width < 550;
+            sidebar.Visibility = narrow ? Visibility.Collapsed : Visibility.Visible;
+            compact.Visibility = narrow ? Visibility.Visible : Visibility.Collapsed;
+            Grid.SetColumn(pages, narrow ? 0 : 1);
+            Grid.SetColumnSpan(pages, narrow ? 2 : 1);
+        }
+        void OnResize(XamlRoot sender, XamlRootChangedEventArgs args) => Resize();
+        XamlRoot? window = null;
+        Loading += (_, _) => { Resize(); window = XamlRoot; window.Changed += OnResize; };
+        Unloaded += (_, _) => { if (window is not null) window.Changed -= OnResize; };
+        Content = layout;
         PrimaryButtonClick += (_, _) => Collect();
     }
 
@@ -106,7 +163,8 @@ public sealed class SettingsDialog : ContentDialog
 
     private static ToggleSwitch Toggle(string label, bool value, Action<bool> set)
     {
-        var toggle = new ToggleSwitch { Header = label, IsOn = value, OnContent = "On", OffContent = "Off" };
+        var toggle = new ToggleSwitch { Header = new TextBlock { Text = label, TextWrapping = TextWrapping.Wrap }, HorizontalAlignment = HorizontalAlignment.Stretch, IsOn = value, OnContent = "On", OffContent = "Off" };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(toggle, label);
         toggle.Toggled += (_, _) => set(toggle.IsOn);
         return toggle;
     }

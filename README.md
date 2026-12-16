@@ -102,9 +102,15 @@ for a new release. These local builds are unsigned.
 
 - Conversation list with contact names and photos, unread dots, and a filter box (Ctrl+K). Pinned
   conversations sit above the list as a grid of large round photos, as in Messages on the Mac.
+- Drag the divider to resize the conversation list, or focus it and use the arrow keys. Double-click
+  to reset its width. Click the arrow beside Messages or press Ctrl+B to collapse the list into a
+  narrow strip with Show conversations, New message and More. The window resizes from the left
+  to keep the conversation in place. Ctrl+K reopens the list for search. WinBlip remembers the
+  width and collapsed state between launches.
 - Right-click a conversation: Pin / Unpin, Mark as Read / Mark as Unread, Hide Alerts / Show Alerts.
-  Pinning, alerts and marking unread change the Mac too, so they follow you to every device. The
-  bridge can do this for one-to-one conversations only; for a group those items are greyed out.
+  Manual read and unread actions sync with the Mac for direct and group conversations. Pinning and
+  alerts change the Mac for one-to-one conversations only. WinBlip verifies read status and retries
+  temporary failures on refresh. A delayed read stops at the last message you saw.
 - Hide Conversation, in the same menu, takes a conversation out of the list on this PC only, groups
   included. Nothing is deleted and the Mac is not told. It comes back by itself with its next message,
   sent or received; until then a search still finds it (marked with a crossed-out eye), where you can
@@ -115,27 +121,35 @@ for a new release. These local builds are unsigned.
   photo Open, Copy image and Save as; on a link Open link and Copy link.
 - Sending text and files: Enter sends, Shift+Enter is a new line; paste an image, drop a file, or use
   the paperclip. A send that fails stays in the thread with Retry.
+- Press Enter in the sidebar filter to search message history. Ctrl+F searches the open conversation
+  with an option to search all conversations. Choose a match and select **Open conversation** to
+  jump to it. Search returns up to 100 results. The transcript loads up to 4,000 messages.
+- Unsent text stays in memory as you switch conversations. Closing the app completely or changing
+  connections clears it. Staged files and reply targets are cleared when you switch chats.
+- Click the smiley beside the composer to browse emoji by category or search by name or shortcode.
+  Choosing an emoji replaces the selection or inserts at the caret. Recent choices last for the session.
 - New conversation (Ctrl+N) by name, number or email, looked up in Contacts on the Mac.
 - New messages arrive by push (the bridge watches the Messages database), with a slow poll as a
   safety net. Toast notifications with a reply box; closing the window keeps WinBlip in the tray.
 - Click a security code notification to copy the code without leaving the app you're using.
   Choose **Open chat** to read the conversation instead. WinBlip recognizes codes in direct
   messages for five minutes. After that or after a restart, clicking opens the chat.
-- Optional, off by default, in Settings: sending tapbacks and inline replies, and marking a
-  conversation read on the Mac when you open it here. While tapbacks or replies are off, the message
-  menu offers a shortcut to turn them on.
+- Settings has sections for Connection, Notifications, Privacy, Messages and Storage. Under
+  **Messages**, enable tapbacks, inline replies, Undo Send or marking a conversation read on the Mac
+  when you open it here. These options start off. Right-click your own plain text iMessage in a
+  direct conversation within two minutes of sending to use **Undo Send**.
 
 Opening a conversation clears its dot on this PC only. Nothing is marked read on the Mac, and no read
 receipt goes out, unless you turn that on or choose Mark as Read from the menu.
 
-Tapbacks, replies, pinning, alerts and marking unread work by driving the Messages window on the Mac,
+Tapbacks, replies, Undo Send, pinning, alerts and marking unread work by driving the Messages window on the Mac,
 so each takes a second or two, briefly brings Messages forward there, and needs one more permission:
 **Accessibility** for `/usr/libexec/sshd-keygen-wrapper` (Privacy & Security > Accessibility). They
 also need the Mac's screen unlocked. The change shows here at once and is put back, with a note under
 the list, if the Mac refuses it.
 
-Not here yet, though the bridge supports them: unsend, FaceTime links, typing indicators, saving
-contacts, full-text search of message history, starting a new group.
+FaceTime links, incoming typing indicators, saving contacts and starting a new group are
+still pending. Older Mac installations may need a bridge upgrade for search or Undo Send.
 
 ## How it is put together
 
@@ -173,7 +187,7 @@ run the real `blip-dispatch`, `imsg`, `contacts` against it. With `WINBLIP_TEST_
 `SshTransportTests` also run the built-in transport over a real SSH connection to
 `tests/fixtures/fake_sshd.py`, which fronts those same tools.
 
-Sending, tapbacks, replies, mark-read, pinning and alerts need Messages.app and are only exercised
+Sending, Undo Send, tapbacks, replies, mark-read, pinning and alerts need Messages.app and are only exercised
 against the fake.
 
 For a picture of the window without a screen, set `WINBLIP_SNAPSHOT` to a `.png` path before starting:
@@ -191,3 +205,7 @@ Fred Nix (MIT). WinBlip bundles the non-test files from Blip's
 under [third_party/blip](third_party/blip), with the [original MIT notice](third_party/blip/LICENSE).
 The notice also ships as Blip-LICENSE.txt and appears in About. The command-line setup
 script can fetch a separate checkout.
+
+The emoji catalog and searchable aliases come from Blip's Unicode Emoji 18.0 and iamcal/emoji-data
+tables. See [Unicode License v3](third_party/blip/UNICODE-LICENSE.txt) and the
+[emoji-data MIT notice](third_party/blip/EMOJI-DATA-LICENSE.txt). Glyph support depends on the Windows font.

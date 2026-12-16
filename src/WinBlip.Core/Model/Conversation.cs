@@ -32,8 +32,7 @@ public sealed partial class Conversation
     public bool IsDraft { get; init; }
 
     /// <summary>
-    /// A one-to-one conversation with a plain phone number or address. Pin, Hide Alerts and
-    /// Mark as Unread drive Messages on the Mac, which can only aim them at one of these.
+    /// A one-to-one conversation with a plain phone number or address. Pin and Hide Alerts require a direct handle.
     /// </summary>
     public bool IsDirect => !IsGroup && !IsDraft && DirectHandle().IsMatch(Id);
 

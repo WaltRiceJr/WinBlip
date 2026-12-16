@@ -13,9 +13,9 @@
         <Grid.RowDefinitions>
             <RowDefinition Height="40" />
             <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
-        <!-- Title bar: the whole strip drags the window; nothing in it is interactive. -->
         <Grid x:Name="TitleBarArea" Grid.Row="0">
             <StackPanel Orientation="Horizontal" Spacing="10" Margin="16,0,0,0" VerticalAlignment="Center">
                 <Image Source="ms-appx:///Assets/winblip.ico" Width="16" Height="16" />
@@ -25,14 +25,15 @@
             </StackPanel>
         </Grid>
 
-        <Grid Grid.Row="1">
+        <Grid x:Name="Workspace" Grid.Row="1">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="320" />
+                <ColumnDefinition x:Name="SidebarColumn" Width="320" />
+                <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="*" />
             </Grid.ColumnDefinitions>
 
             <!-- Sidebar -->
-            <Grid Grid.Column="0">
+            <Grid x:Name="Sidebar" Grid.Column="0">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
@@ -40,13 +41,25 @@
                     <RowDefinition Height="Auto" />
                 </Grid.RowDefinitions>
 
-                <Grid Grid.Row="0" Margin="16,2,8,8">
+                <Grid x:Name="SidebarHeader" Grid.Row="0" Margin="8,2,4,8">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
-                    <TextBlock Text="Messages" Style="{ThemeResource SubtitleTextBlockStyle}" VerticalAlignment="Center" />
+                    <StackPanel x:Name="SidebarHeading" Orientation="Horizontal" Spacing="4">
+                        <Button x:Name="SidebarToggle" Style="{ThemeResource SubtleButtonStyle}" Padding="6,8"
+                                Click="OnToggleSidebar" ToolTipService.ToolTip="Hide conversations (Ctrl+B)"
+                                AutomationProperties.Name="Hide conversations">
+                            <FontIcon x:Name="SidebarChevron" Glyph="&#xE76B;" FontSize="14" />
+                        </Button>
+                        <TextBlock x:Name="MessagesTitle" Text="Messages" Style="{ThemeResource SubtitleTextBlockStyle}" VerticalAlignment="Center" />
+                    </StackPanel>
                     <Button x:Name="NewButton" Grid.Column="1" Style="{ThemeResource SubtleButtonStyle}" Padding="8" Click="OnNewConversation"
                             ToolTipService.ToolTip="New message (Ctrl+N)" AutomationProperties.Name="New message">
                         <FontIcon Glyph="&#xE70F;" FontSize="16" />
@@ -77,8 +90,8 @@
                     </Button>
                 </Grid>
 
-                <AutoSuggestBox x:Name="SearchBox" Grid.Row="1" Margin="12,0,12,8" PlaceholderText="Search"
-                                QueryIcon="Find" TextChanged="OnSearchChanged" />
+                <AutoSuggestBox x:Name="SearchBox" Grid.Row="1" Margin="12,0,12,8" PlaceholderText="Filter chats or Enter to search" ToolTipService.ToolTip="Press Enter to search all messages. Ctrl+F searches the open conversation."
+                                QueryIcon="Find" QuerySubmitted="OnSearchSubmitted" TextChanged="OnSearchChanged" />
 
                 <ListView x:Name="ConversationList" Grid.Row="2" ItemsSource="{x:Bind Conversations}"
                           SelectionMode="Single" SelectionChanged="OnConversationSelected"
@@ -182,11 +195,14 @@
                     </ListView.ItemTemplate>
                 </ListView>
 
-                <TextBlock x:Name="ListEmptyText" Grid.Row="2" Visibility="Collapsed" Margin="24,32,24,0"
+                <Grid x:Name="ListPlaceholder" Grid.Row="2">
+                    <TextBlock x:Name="ListEmptyText" Visibility="Collapsed" Margin="24,32,24,0"
                            HorizontalAlignment="Center" VerticalAlignment="Top" TextAlignment="Center" TextWrapping="Wrap"
                            Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
 
-                <StackPanel Grid.Row="3">
+                </Grid>
+
+                <StackPanel x:Name="Notices" Grid.Row="3">
                     <!-- Why a pin, an alert switch or a read mark did not take on the Mac. -->
                     <InfoBar x:Name="SidebarNotice" Margin="8,0,8,8" Severity="Error" IsOpen="False" />
                     <InfoBar x:Name="OfflineBar" Margin="8,0,8,8" Severity="Warning" IsClosable="False" IsOpen="False"
@@ -198,8 +214,17 @@
                 </StackPanel>
             </Grid>
 
+            <controls:SidebarDivider x:Name="Divider" Grid.Column="1" Width="10"
+                    AutomationProperties.Name="Resize conversations"
+                    ToolTipService.ToolTip="Drag or use Left and Right to resize. Double-click to reset.">
+                <Grid Background="Transparent">
+                    <Border x:Name="Grip" Width="3" Height="36" CornerRadius="2"
+                            Background="{ThemeResource TextFillColorSecondaryBrush}" Opacity="0.45" />
+                </Grid>
+            </controls:SidebarDivider>
+
             <!-- Content -->
-            <Grid Grid.Column="1" Background="{ThemeResource LayerFillColorDefaultBrush}"
+            <Grid x:Name="MessageSection" Grid.Column="2" Background="{ThemeResource LayerFillColorDefaultBrush}"
                   BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1,1,0,0" CornerRadius="8,0,0,0">
 
                 <Grid x:Name="ThreadPane" Visibility="Collapsed" AllowDrop="True" DragOver="OnThreadDragOver" Drop="OnThreadDrop">
@@ -282,6 +307,7 @@
                             <ColumnDefinition Width="Auto" />
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
                         <Button x:Name="AttachButton" Style="{ThemeResource SubtleButtonStyle}" Padding="9" VerticalAlignment="Bottom"
                                 Click="OnAttach" ToolTipService.ToolTip="Attach a file" AutomationProperties.Name="Attach a file">
@@ -291,7 +317,33 @@
                                  PlaceholderText="iMessage" CornerRadius="16" Padding="12,7,12,7" VerticalAlignment="Bottom"
                                  IsSpellCheckEnabled="True" ScrollViewer.VerticalScrollBarVisibility="Auto"
                                  PreviewKeyDown="OnComposerKeyDown" Paste="OnComposerPaste" TextChanged="OnComposerTextChanged" />
-                        <Button x:Name="SendButton" Grid.Column="2" Style="{ThemeResource AccentButtonStyle}" Padding="9" CornerRadius="18"
+                        <Button Grid.Column="2" Style="{ThemeResource SubtleButtonStyle}" Padding="9" VerticalAlignment="Bottom"
+                                AutomationProperties.Name="Choose emoji" ToolTipService.ToolTip="Choose emoji">
+                            <FontIcon Glyph="&#xE76E;" FontSize="18" />
+                            <Button.Flyout>
+                                <Flyout Placement="Top" Opened="OnEmojiOpened">
+                                    <StackPanel Spacing="8" Width="304">
+                                        <TextBox x:Name="EmojiQuery" PlaceholderText="Search emoji" TextChanged="OnEmojiQuery" />
+                                        <ComboBox x:Name="EmojiCategory" HorizontalAlignment="Stretch" AutomationProperties.Name="Emoji category"
+                                                  SelectionChanged="OnEmojiCategory" />
+                                        <Grid>
+                                            <TextBlock x:Name="EmojiEmpty" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                            <GridView x:Name="EmojiGrid" Height="236" SelectionMode="None" IsItemClickEnabled="True"
+                                                      ItemClick="OnEmojiClick" ScrollViewer.VerticalScrollBarVisibility="Auto">
+                                                <GridView.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <TextBlock Text="{Binding Glyph}" ToolTipService.ToolTip="{Binding Name}"
+                                                                   AutomationProperties.Name="{Binding Name}" FontFamily="Segoe UI Emoji"
+                                                                   FontSize="23" Width="40" Height="40" TextAlignment="Center" Padding="0,4,0,0" />
+                                                    </DataTemplate>
+                                                </GridView.ItemTemplate>
+                                            </GridView>
+                                        </Grid>
+                                    </StackPanel>
+                                </Flyout>
+                            </Button.Flyout>
+                        </Button>
+                        <Button x:Name="SendButton" Grid.Column="3" Style="{ThemeResource AccentButtonStyle}" Padding="9" CornerRadius="18"
                                 VerticalAlignment="Bottom" IsEnabled="False" Click="OnSendClick"
                                 ToolTipService.ToolTip="Send (Enter)" AutomationProperties.Name="Send">
                             <FontIcon Glyph="&#xE74A;" FontSize="16" />

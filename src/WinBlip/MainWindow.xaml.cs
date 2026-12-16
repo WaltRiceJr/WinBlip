@@ -8,6 +8,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Windows.ApplicationModel.DataTransfer;
+using Windows.Graphics;
 using Windows.Graphics.Imaging;
 using Windows.Storage;
 using WinBlip.Controls;
@@ -38,6 +39,9 @@ public sealed partial class MainWindow : Window, IMessageRowHost
     private readonly Dictionary<string, ConversationVM> _rows = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, List<PendingSend>> _pending = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, List<WireMessage>> _threads = new(StringComparer.OrdinalIgnoreCase);   // memory only
+    private readonly Dictionary<string, string> _draftText = new(StringComparer.OrdinalIgnoreCase);
+    private long? _searchTarget;
+    private bool _searchOpen;
     private readonly List<Conversation> _drafts = [];
 
     private BlipSession? _session;
@@ -74,10 +78,11 @@ public sealed partial class MainWindow : Window, IMessageRowHost
         SetTitleBar(TitleBarArea);
         var iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "winblip.ico");
         if (File.Exists(iconPath)) AppWindow.SetIcon(iconPath);
-        AppWindow.Resize(new Windows.Graphics.SizeInt32(Math.Clamp(host.State.WindowWidth, 720, 4000), Math.Clamp(host.State.WindowHeight, 480, 3000)));
+        var minimumWidth = host.State.SidebarCollapsed ? 320 : 680;
+        AppWindow.Resize(new SizeInt32(Math.Clamp(host.State.WindowWidth, minimumWidth, 4000), Math.Clamp(host.State.WindowHeight, 480, 3000)));
         if (AppWindow.Presenter is OverlappedPresenter presenter)
         {
-            presenter.PreferredMinimumWidth = 680;
+            presenter.PreferredMinimumWidth = minimumWidth;
             presenter.PreferredMinimumHeight = 440;
         }
 
@@ -85,9 +90,23 @@ public sealed partial class MainWindow : Window, IMessageRowHost
         if (host.State.LastConversation.Length > 0) _pendingOpen = host.State.LastConversation;
 
         MessageRow.Host = this;
+        Workspace.SizeChanged += (_, _) => LayoutSidebar();
+        Divider.ResizeTo += width =>
+        {
+            _host.State.SidebarWidth = AppState.FitSidebar(Math.Round(width), Workspace.ActualWidth);
+            LayoutSidebar();
+        };
+        Divider.ResetWidth += () => { _host.State.SidebarWidth = AppState.DefaultSidebarWidth; LayoutSidebar(); };
+        Divider.Highlight += active => Grip.Opacity = active ? 1 : 0.45;
+        ApplySidebarVisibility(host.State.SidebarCollapsed);
+        AddAccelerator(VirtualKey.B, VirtualKeyModifiers.Control, ToggleSidebar);
         AddAccelerator(VirtualKey.N, VirtualKeyModifiers.Control, () => OnNewConversation(this, new RoutedEventArgs()));
-        AddAccelerator(VirtualKey.K, VirtualKeyModifiers.Control, () => SearchBox.Focus(FocusState.Keyboard));
-        AddAccelerator(VirtualKey.F, VirtualKeyModifiers.Control, () => SearchBox.Focus(FocusState.Keyboard));
+        AddAccelerator(VirtualKey.K, VirtualKeyModifiers.Control, () =>
+        {
+            SetSidebarCollapsed(false);
+            SearchBox.Focus(FocusState.Keyboard);
+        });
+        AddAccelerator(VirtualKey.F, VirtualKeyModifiers.Control, () => SearchMessages(_active?.Model, ""));
         AddAccelerator(VirtualKey.Escape, VirtualKeyModifiers.None, ClearStaged);
 
         Activated += OnActivated;
@@ -207,11 +226,15 @@ public sealed partial class MainWindow : Window, IMessageRowHost
     {
         if (_session is not null)
         {
+            _session.ReadSyncFailed -= OnReadFailure;
             _session.StatusChanged -= OnStatus;
             _session.ConversationsChanged -= OnConversations;
             _session.Refreshed -= OnRefreshed;
             _session.NewInbound -= OnInbound;
         }
+        CloseThread();
+        _draftText.Clear();
+        _drafts.Clear();
         _session = _host.Session;
         _threads.Clear();
         _latest = [];
@@ -226,6 +249,7 @@ public sealed partial class MainWindow : Window, IMessageRowHost
             OfflineBar.IsOpen = false;
             return;
         }
+        _session.ReadSyncFailed += OnReadFailure;
         _session.StatusChanged += OnStatus;
         _session.ConversationsChanged += OnConversations;
         _session.Refreshed += OnRefreshed;
@@ -237,6 +261,7 @@ public sealed partial class MainWindow : Window, IMessageRowHost
 
     private void OnStatus(SessionStatus s) => _ui.TryEnqueue(() => ApplyStatus(s));
     private void OnConversations(IReadOnlyList<Conversation> list) => _ui.TryEnqueue(() => ApplyConversations(list));
+    private void OnReadFailure(string message) => _ui.TryEnqueue(() => ShowSidebarNotice("Read status could not sync", message));
     private void OnRefreshed() => _ui.TryEnqueue(() => { if (_active is not null) _ = ReloadThreadAsync(); });
 
     private void OnInbound(IReadOnlyList<InboundNotice> notices) => _ui.TryEnqueue(() =>
@@ -273,6 +298,106 @@ public sealed partial class MainWindow : Window, IMessageRowHost
     }
 
     // ---------------------------------------------------------------- sidebar
+
+    private void OnToggleSidebar(object sender, RoutedEventArgs e) => ToggleSidebar();
+
+    private void ToggleSidebar() => SetSidebarCollapsed(!_host.State.SidebarCollapsed);
+
+    private const double RailWidth = 48;
+    private (int Width, int Change, double Scale)? _compactSize;
+    private RectInt32? _collapsedFromMaximized;
+
+    private void SetSidebarCollapsed(bool collapsed)
+    {
+        if (collapsed == _host.State.SidebarCollapsed) return;
+        var pos = AppWindow.Position;
+        var size = AppWindow.Size;
+        var scale = Root.XamlRoot.RasterizationScale;
+        var presenter = AppWindow.Presenter as OverlappedPresenter;
+        var maximized = presenter?.State == OverlappedPresenterState.Maximized;
+        var restoreMaximized = !collapsed && _collapsedFromMaximized is { } saved &&
+            saved.X == pos.X && saved.Y == pos.Y && saved.Width == size.Width && saved.Height == size.Height;
+        _collapsedFromMaximized = null;
+
+        // AppWindow uses physical pixels. Measure the actual split, including layout rounding and
+        // the divider, before hiding it. Change the left edge and width in one native operation.
+        int Pixels(double value) => (int)Math.Round(value * scale);
+        var split = Pixels(MessageSection.TransformToVisual(Workspace).TransformPoint(default).X);
+        int delta;
+        if (collapsed)
+        {
+            delta = Pixels(RailWidth) - split;
+            _compactSize = (size.Width + delta, -delta, scale);
+        }
+        else if (_compactSize is { } compact && compact.Width == size.Width && compact.Scale == scale)
+            delta = compact.Change;
+        else
+        {
+            // A compact window can be resized below the normal thread minimum. In that
+            // case the expanded grid will use its smallest sidebar, even after a restart.
+            var preferred = _host.State.SidebarWidth;
+            var sidebar = MessageSection.ActualWidth < AppState.MinimumThreadWidth ? AppState.MinimumSidebarWidth : preferred;
+            delta = Pixels(sidebar) + Pixels(Divider.Width) - split;
+        }
+        var work = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Nearest).WorkArea;
+        var width = size.Width + delta;
+        var left = pos.X - delta;
+        var frame = size.Width - AppWindow.ClientSize.Width;
+        if (!collapsed && left < work.X - frame / 2)
+        {
+            // When the user moved the compact window to the screen edge, keep the list reachable.
+            left = work.X - frame / 2;
+            width = Math.Min(width, work.Width + frame);
+        }
+        if (presenter is not null)
+            presenter.PreferredMinimumWidth = collapsed ? Math.Min(320, width) : Math.Min(680, width);
+        if (maximized && collapsed) presenter!.Restore();
+        ApplySidebarVisibility(collapsed);
+        if (restoreMaximized) presenter?.Maximize();
+        else if (!maximized || collapsed)
+        {
+            AppWindow.MoveAndResize(new RectInt32(left, pos.Y, width, size.Height));
+            if (maximized)
+                _collapsedFromMaximized = new RectInt32(AppWindow.Position.X, AppWindow.Position.Y,
+                    AppWindow.Size.Width, AppWindow.Size.Height);
+        }
+    }
+
+    private void ApplySidebarVisibility(bool collapsed)
+    {
+        _host.State.SidebarCollapsed = collapsed;
+        // Connection and action failures must remain visible even when the list is hidden.
+        var noticeHost = collapsed ? Root : Sidebar;
+        if (Notices.Parent is Grid previous && previous != noticeHost)
+        {
+            previous.Children.Remove(Notices);
+            Grid.SetRow(Notices, collapsed ? 2 : 3);
+            noticeHost.Children.Add(Notices);
+        }
+        var visible = collapsed ? Visibility.Collapsed : Visibility.Visible;
+        Divider.Visibility = SearchBox.Visibility = ConversationList.Visibility = ListPlaceholder.Visibility = visible;
+        MessagesTitle.Visibility = visible;
+        SidebarHeader.Margin = collapsed ? new Thickness(0, 2, 0, 8) : new Thickness(8, 2, 4, 8);
+        SidebarHeader.RowSpacing = collapsed ? 4 : 0;
+        SidebarHeading.HorizontalAlignment = collapsed ? HorizontalAlignment.Center : HorizontalAlignment.Left;
+        Grid.SetRow(NewButton, collapsed ? 1 : 0);
+        Grid.SetColumn(NewButton, collapsed ? 0 : 1);
+        Grid.SetRow(MoreButton, collapsed ? 2 : 0);
+        Grid.SetColumn(MoreButton, collapsed ? 0 : 2);
+        NewButton.HorizontalAlignment = MoreButton.HorizontalAlignment = HorizontalAlignment.Center;
+        SidebarChevron.Glyph = collapsed ? "\uE76C" : "\uE76B";
+        var label = collapsed ? "Show conversations" : "Hide conversations";
+        ToolTipService.SetToolTip(SidebarToggle, $"{label} (Ctrl+B)");
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(SidebarToggle, label);
+        LayoutSidebar();
+    }
+
+    private void LayoutSidebar()
+    {
+        var state = _host.State;
+        var width = state.SidebarCollapsed ? RailWidth : AppState.FitSidebar(state.SidebarWidth, Workspace.ActualWidth);
+        if (SidebarColumn.Width.Value != width) SidebarColumn.Width = new GridLength(width);
+    }
 
     private void ApplyConversations(IReadOnlyList<Conversation> list)
     {
@@ -350,9 +475,19 @@ public sealed partial class MainWindow : Window, IMessageRowHost
     private void SetActive(ConversationVM? row)
     {
         if (_active == row) return;
-        if (_active is not null) _active.IsActive = false;
+        if (_active is { } previous)
+        {
+            previous.IsActive = false;
+            if (Composer.Text.Length > 0) _draftText[previous.Id] = Composer.Text;
+            else _draftText.Remove(previous.Id);
+        }
+        _searchTarget = null;
+        _emojiFlyout?.Hide();
         _active = row;
         if (row is not null) row.IsActive = true;
+        var key = row is null ? null : _draftText.Keys.FirstOrDefault(id => row.Model.Matches(id));
+        Composer.Text = key is not null && _draftText.Remove(key, out var text) ? text : "";
+        Composer.SelectionStart = Composer.Text.Length;
     }
 
     private void UpdateListEmpty()
@@ -372,6 +507,35 @@ public sealed partial class MainWindow : Window, IMessageRowHost
     {
         // Photos are fetched for rows that are actually shown, not for all 300 conversations.
         if (!args.InRecycleQueue && args.Item is ConversationVM row) row.EnsureAvatar(_host.Media);
+    }
+
+    private void OnSearchSubmitted(AutoSuggestBox sender, AutoSuggestBoxQuerySubmittedEventArgs args) =>
+        SearchMessages(null, args.QueryText);
+
+    private async void SearchMessages(Conversation? scope, string initial)
+    {
+        if (_session is not { } session || _searchOpen) return;
+        _searchOpen = true;
+        try
+        {
+            var dialog = new MessageSearchDialog(session, scope is { IsDraft: false } ? scope : null, initial) { XamlRoot = Root.XamlRoot };
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary || dialog.Hit is not { Chat: { } chat } hit || _session != session) return;
+            if (!_latest.Any(c => c.Matches(chat)))
+            {
+                // A hit can predate the normal 300-conversation inbox. Resolve group GUIDs before enabling sends.
+                var older = await session.ResolveConversationAsync(chat);
+                if (_session != session) return;
+                if (older is null) { ShowSidebarNotice("Search", "This conversation is no longer available."); return; }
+                _drafts.Add(older);
+            }
+            SearchBox.Text = "";
+            ApplyConversations(session.Conversations);
+            if (!OpenById(chat)) return;
+            _searchTarget = hit.Id;
+            await ReloadThreadAsync();
+        }
+        catch (Exception ex) { ShowSidebarNotice("Search", ex.Message); }
+        finally { _searchOpen = false; }
     }
 
     private void OnSearchChanged(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args) => ApplyConversations(_latest);
@@ -455,8 +619,7 @@ public sealed partial class MainWindow : Window, IMessageRowHost
             menu.Items.Add(item);
         }
 
-        // Messages on the Mac can only be aimed at a one-to-one conversation for these, so groups
-        // keep whatever was set there. Reading is the exception: that is also a local mark.
+        // Pinning and alerts require a direct handle. Read actions also accept group IDs.
         Add(c.Pinned ? "Unpin" : "Pin", c.Pinned ? "\uE77A" : "\uE718", c.IsDirect,
             () => Act(row, c.Pinned ? "Could not unpin on the Mac" : "Could not pin on the Mac", s => s.SetPinnedAsync(c, !c.Pinned)));
         menu.Items.Add(new MenuFlyoutSeparator());
@@ -464,7 +627,7 @@ public sealed partial class MainWindow : Window, IMessageRowHost
             Add("Mark as Read", "\uE8C3", true,
                 () => Act(row, "Marked read here, but the Mac did not confirm", s => s.MarkReadEverywhereAsync(c)));
         else
-            Add("Mark as Unread", "\uE8BD", c.IsDirect, () => MarkUnread(row));
+            Add("Mark as Unread", "\uE8BD", c.IsDirect || c.IsGroup, () => MarkUnread(row));
         Add(c.Muted ? "Show Alerts" : "Hide Alerts", c.Muted ? "\uEA8F" : "\uE7ED", c.IsDirect,
             () => Act(row, c.Muted ? "Could not show alerts on the Mac" : "Could not hide alerts on the Mac", s => s.SetMutedAsync(c, !c.Muted)));
         // Local only, so it works for groups too. It returns with its next message.
@@ -541,7 +704,6 @@ public sealed partial class MainWindow : Window, IMessageRowHost
         _host.State.LastConversation = row.Id;
         _limit = FirstPage;
         ClearStaged();
-        Composer.Text = "";
         ThreadError.IsOpen = false;
         _messages = _threads.GetValueOrDefault(row.Id) ?? [];
         _sendService = row.Model.IsGroup ? "iMessage" : ThreadLayout.SendServiceFor(_messages, row.Id);
@@ -602,6 +764,12 @@ public sealed partial class MainWindow : Window, IMessageRowHost
         {
             var messages = row.Model.IsDraft ? [] : await session.LoadThreadAsync(row.Model, _limit, cts.Token);
             if (cts.IsCancellationRequested || _active != row) return;
+            while (_searchTarget is { } target && !messages.Any(m => m.Id == target) && messages.Count >= _limit && _limit < MaxPage)
+            {
+                _limit = Math.Min(_limit * 4, MaxPage);
+                messages = await session.LoadThreadAsync(row.Model, _limit, cts.Token);
+                if (cts.IsCancellationRequested || _active != row) return;
+            }
             _messages = messages;
             _threads[row.Id] = messages;
             ThreadError.IsOpen = false;
@@ -611,6 +779,16 @@ public sealed partial class MainWindow : Window, IMessageRowHost
 
             SettlePending(row.Id, messages);
             RenderItems(scrollToEnd);
+            if (_searchTarget is { } id)
+            {
+                _searchTarget = null;
+                var hit = Items.OfType<ThreadItem>().FirstOrDefault(i => i.Message?.Id == id);
+                if (hit is null) ShowThreadError("That match is outside the available conversation history.");
+                else _ui.TryEnqueue(DispatcherQueuePriority.Low, () =>
+                {
+                    if (_active == row && Items.Contains(hit)) MessageList.ScrollIntoView(hit, ScrollIntoViewAlignment.Leading);
+                });
+            }
             MarkActiveRead();
         }
         catch (OperationCanceledException) { }
@@ -679,6 +857,59 @@ public sealed partial class MainWindow : Window, IMessageRowHost
     }
 
     // ---------------------------------------------------------------- composing
+
+    private readonly List<EmojiEntry> _recentEmoji = [];
+    private Flyout? _emojiFlyout;
+    private int _emojiStart, _emojiLength;
+
+    private void OnEmojiOpened(object sender, object e)
+    {
+        _emojiFlyout = (Flyout)sender;
+        (_emojiStart, _emojiLength) = (Composer.SelectionStart, Composer.SelectionLength);
+        if (EmojiCategory.Items.Count == 0)
+        {
+            EmojiCategory.Items.Add("Recent");
+            foreach (var category in EmojiCatalog.All.Select(entry => entry.Category).Distinct())
+                EmojiCategory.Items.Add(category);
+        }
+        EmojiQuery.Text = "";
+        EmojiCategory.SelectedIndex = _recentEmoji.Count > 0 ? 0 : 1;
+        UpdateEmoji();
+        EmojiQuery.Focus(FocusState.Programmatic);
+    }
+
+    private void OnEmojiQuery(object sender, TextChangedEventArgs e) => UpdateEmoji();
+    private void OnEmojiCategory(object sender, SelectionChangedEventArgs e) => UpdateEmoji();
+
+    private void UpdateEmoji()
+    {
+        if (_emojiFlyout is null) return;
+        var searching = !string.IsNullOrWhiteSpace(EmojiQuery.Text);
+        EmojiCategory.Visibility = searching ? Visibility.Collapsed : Visibility.Visible;
+        EmojiGrid.ItemsSource = searching ? EmojiCatalog.Find(EmojiQuery.Text).ToList()
+            : EmojiCategory.SelectedIndex == 0 ? _recentEmoji.ToList()
+            : EmojiCatalog.All.Where(entry => entry.Category == EmojiCategory.SelectedItem as string).ToList();
+        EmojiEmpty.Visibility = EmojiGrid.Items.Count > 0 ? Visibility.Collapsed : Visibility.Visible;
+        EmojiEmpty.Text = searching ? "No matching emoji" : "Recently used emoji will appear here.";
+        if (EmojiGrid.Items.Count > 0) EmojiGrid.ScrollIntoView(EmojiGrid.Items[0]);
+    }
+
+    private void OnEmojiClick(object sender, ItemClickEventArgs e)
+    {
+        if (e.ClickedItem is EmojiEntry entry) InsertEmoji(entry);
+    }
+
+    private void InsertEmoji(EmojiEntry entry)
+    {
+        _recentEmoji.Remove(entry);
+        _recentEmoji.Insert(0, entry);
+        if (_recentEmoji.Count > 30) _recentEmoji.RemoveAt(30);
+        _emojiFlyout?.Hide();
+        Composer.Focus(FocusState.Programmatic);
+        Composer.Select(_emojiStart, _emojiLength);
+        Composer.SelectedText = entry.Glyph;
+        Composer.Select(_emojiStart + entry.Glyph.Length, 0);
+    }
 
     private void OnComposerTextChanged(object sender, TextChangedEventArgs e) => UpdateSendButton();
 
@@ -924,6 +1155,23 @@ public sealed partial class MainWindow : Window, IMessageRowHost
 
     MediaCache? IMessageRowHost.Media => _host.Media;
     bool IMessageRowHost.IsGroup => _active?.Model.IsGroup == true;
+    bool IMessageRowHost.UnsendEnabled => _host.Settings.Unsend;
+    public async void Unsend(ThreadItem item)
+    {
+        if (!_host.Settings.Unsend || _session is not { } session || _active is not { } row || !Items.Contains(item)) return;
+        if (!MessageActions.CanUnsend(item, row.Model.IsGroup, DateTime.UtcNow))
+        {
+            ShowThreadError("This message is no longer eligible for Undo Send.");
+            return;
+        }
+        try
+        {
+            await session.Bridge.UnsendAsync(item.Message!.Guid!);
+            session.RequestRefresh();
+        }
+        catch (Exception ex) { ShowSidebarNotice(row.Title, $"Undo Send failed: {ex.Message}"); }
+    }
+
     bool IMessageRowHost.TapbacksEnabled => _host.Settings.Tapbacks;
     bool IMessageRowHost.RepliesEnabled => _host.Settings.Replies;
 
@@ -1049,7 +1297,7 @@ public sealed partial class MainWindow : Window, IMessageRowHost
 
     private async void OnSettings(object sender, RoutedEventArgs e)
     {
-        var dialog = new SettingsDialog(_host) { XamlRoot = Root.XamlRoot };
+        var dialog = new SettingsDialog(_host, showMessages: ReferenceEquals(sender, this)) { XamlRoot = Root.XamlRoot };
         if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
         await _host.ApplySettingsAsync(dialog.Result);
         ShowPane();

@@ -83,9 +83,9 @@ public sealed class NewConversationDialog : ContentDialog
             foreach (var c in contacts)
             {
                 foreach (var p in c.Phones ?? [])
-                    if (AsHandle(p.Number ?? "") is { } h) _results.Items.Add(new Choice(c.Name ?? "", h, Suffix(p.Label)));
+                    if (AsHandle(p.Number ?? "") is { } h) _results.Items.Add(new Choice(c.Name ?? "", h, TextUtil.ContactLabelSuffix(p.Label)));
                 foreach (var e in c.Emails ?? [])
-                    if (!string.IsNullOrWhiteSpace(e.Address)) _results.Items.Add(new Choice(c.Name ?? "", e.Address!.Trim(), Suffix(e.Label)));
+                    if (!string.IsNullOrWhiteSpace(e.Address)) _results.Items.Add(new Choice(c.Name ?? "", e.Address!.Trim(), TextUtil.ContactLabelSuffix(e.Label)));
             }
             _hint.Text = _results.Items.Count == 0 && typed is null
                 ? "No contact matches. Type a full phone number or email address to write to someone new."
@@ -94,8 +94,6 @@ public sealed class NewConversationDialog : ContentDialog
         catch (OperationCanceledException) { }
         catch (Exception e) { _hint.Text = $"Contacts could not be searched: {e.Message}"; }
     }
-
-    private static string Suffix(string? label) => string.IsNullOrWhiteSpace(label) ? "" : $"  ({label})";
 
     /// <summary>A phone number or email the Mac can send to, or null when the text is neither.</summary>
     public static string? AsHandle(string text)
